@@ -166,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dock.bar.iconSize = prefs.iconSize
             dock.bar.spacing = prefs.spacing
             dock.bar.showRunningDot = prefs.runningDot
+            dock.bar.panelOpacity = prefs.panelOpacity
             dock.bar.needsDisplay = true
         }
 

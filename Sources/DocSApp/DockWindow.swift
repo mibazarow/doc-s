@@ -17,9 +17,10 @@ final class DockWindow: NSPanel {
             backing: .buffered,
             defer: false
         )
-        // Непрозрачное окно: композитору не нужно смешивать слой с рабочим столом
-        isOpaque = true
-        backgroundColor = .black
+        // Окно прозрачное, фон рисует сама панель: иначе настройка прозрачности
+        // подложки не сработает — система проигнорирует альфу в непрозрачном окне.
+        isOpaque = false
+        backgroundColor = .clear
         hasShadow = false
         level = .statusBar
         collectionBehavior = [

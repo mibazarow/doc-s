@@ -5,16 +5,19 @@ final class SettingsWindowController: NSWindowController {
 
     private let iconSizeSlider = NSSlider(value: 23, minValue: 12, maxValue: 52, target: nil, action: nil)
     private let spacingSlider = NSSlider(value: 5, minValue: 0, maxValue: 20, target: nil, action: nil)
+    /// Прозрачность подложки в процентах: 100 — как было, 0 — подложки нет.
+    private let opacitySlider = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
     private let dotCheck = NSButton(checkboxWithTitle: "Точка под запущенными приложениями", target: nil, action: nil)
     private let hideDockCheck = NSButton(checkboxWithTitle: "Скрывать системный Dock", target: nil, action: nil)
     private let iconValue = NSTextField(labelWithString: "23")
     private let spacingValue = NSTextField(labelWithString: "5")
+    private let opacityValue = NSTextField(labelWithString: "100%")
 
     var onChange: (() -> Void)?
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -45,7 +48,7 @@ final class SettingsWindowController: NSWindowController {
             control.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
             if let value {
                 value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-                value.widthAnchor.constraint(equalToConstant: 34).isActive = true
+                value.widthAnchor.constraint(equalToConstant: 46).isActive = true
             }
             return line
         }
@@ -56,6 +59,9 @@ final class SettingsWindowController: NSWindowController {
         spacingSlider.target = self
         spacingSlider.action = #selector(changed)
         spacingSlider.isContinuous = true
+        opacitySlider.target = self
+        opacitySlider.action = #selector(changed)
+        opacitySlider.isContinuous = true
         dotCheck.target = self
         dotCheck.action = #selector(changed)
         hideDockCheck.target = self
@@ -63,6 +69,7 @@ final class SettingsWindowController: NSWindowController {
 
         stack.addArrangedSubview(row("Размер иконки", iconSizeSlider, iconValue))
         stack.addArrangedSubview(row("Отступ между иконками", spacingSlider, spacingValue))
+        stack.addArrangedSubview(row("Прозрачность подложки", opacitySlider, opacityValue))
         stack.addArrangedSubview(dotCheck)
         stack.addArrangedSubview(hideDockCheck)
 
@@ -85,16 +92,19 @@ final class SettingsWindowController: NSWindowController {
         let prefs = Preferences.shared
         iconSizeSlider.doubleValue = Double(prefs.iconSize)
         spacingSlider.doubleValue = Double(prefs.spacing)
+        opacitySlider.doubleValue = Double(prefs.panelOpacity) * 100
         dotCheck.state = prefs.runningDot ? .on : .off
         hideDockCheck.state = prefs.hideSystemDock ? .on : .off
         iconValue.stringValue = "\(Int(prefs.iconSize))"
         spacingValue.stringValue = "\(Int(prefs.spacing))"
+        opacityValue.stringValue = "\(Int((prefs.panelOpacity * 100).rounded()))%"
     }
 
     @objc private func changed() {
         let prefs = Preferences.shared
         prefs.iconSize = CGFloat(iconSizeSlider.doubleValue)
         prefs.spacing = CGFloat(spacingSlider.doubleValue)
+        prefs.panelOpacity = CGFloat(opacitySlider.doubleValue / 100)
         prefs.runningDot = dotCheck.state == .on
         let hide = hideDockCheck.state == .on
         if prefs.hideSystemDock != hide {
@@ -103,6 +113,7 @@ final class SettingsWindowController: NSWindowController {
         }
         iconValue.stringValue = "\(Int(prefs.iconSize))"
         spacingValue.stringValue = "\(Int(prefs.spacing))"
+        opacityValue.stringValue = "\(Int((prefs.panelOpacity * 100).rounded()))%"
         onChange?()
     }
 }

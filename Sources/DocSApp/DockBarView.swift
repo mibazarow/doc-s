@@ -72,6 +72,9 @@ final class DockBarView: NSView, NSDraggingSource {
     var iconSize: CGFloat = 23 { didSet { needsDisplay = true } }
     var spacing: CGFloat = 5 { didSet { needsDisplay = true } }
     var showRunningDot = true
+    /// Прозрачность подложки, 0…1. Иконки, подписи и точка под запущенными
+    /// рисуются с полной непрозрачностью при любом значении: гасится только фон.
+    var panelOpacity: CGFloat = 1 { didSet { needsDisplay = true } }
 
     private let sidePadding: CGFloat = 7
     private let dotArea: CGFloat = 3.5
@@ -418,13 +421,18 @@ final class DockBarView: NSView, NSDraggingSource {
     // MARK: - Отрисовка
 
     override func draw(_ dirtyRect: NSRect) {
-        // Непрозрачная подложка: без блюра и альфы, видеокарта не нужна
-        NSColor.black.setFill()
-        NSBezierPath(rect: bounds).fill()
+        // Подложка. Прозрачность задаётся настройкой: при нуле подложки нет
+        // совсем, на экране остаются только иконки. Гасится именно фон —
+        // иконки, подписи и точка под запущенными рисуются как обычно.
+        let alpha = min(max(panelOpacity, 0), 1)
+        if alpha > 0.001 {
+            NSColor.black.withAlphaComponent(alpha).setFill()
+            NSBezierPath(rect: bounds).fill()
 
-        // Тонкая линия сверху
-        NSColor.white.withAlphaComponent(0.08).setFill()
-        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+            // Тонкая линия сверху — часть подложки, поэтому гаснет вместе с ней.
+            NSColor.white.withAlphaComponent(0.08 * alpha).setFill()
+            NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+        }
 
         let placed = placements()
 

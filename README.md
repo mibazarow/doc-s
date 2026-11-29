@@ -216,8 +216,14 @@ Slack, Preview — они так умеют) на обычный `activate` не
 
 - размер иконки (12–52, по умолчанию 23);
 - отступ между иконками (0–20, по умолчанию 5);
+- прозрачность подложки (0–100 %, по умолчанию 100);
 - точка под запущенными приложениями;
 - скрывать системный Dock.
+
+**Прозрачность подложки** гасит только фон панели — иконки, подписи и точки
+под запущенными остаются при полной непрозрачности. На нуле подложки нет
+совсем: на экране висят одни иконки, и панель занимает место, но не заслоняет
+обои. Ползунок тянется в реальном времени, окно перерисовывается сразу.
 
 Всё в `UserDefaults` (`docs.*`). Список — в
 `~/Library/Application Support/Doc-S/dock.json`.
@@ -229,7 +235,7 @@ Slack, Preview — они так умеют) на обычный `activate` не
 запуск: правый клик → «Открыть» (или `xattr -d com.apple.quarantine Doc-S.app`).
 
 ```bash
-curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.5.0.zip
+curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.6.0.zip
 unzip Doc-S.zip -d /Applications
 xattr -dr com.apple.quarantine /Applications/Doc-S.app
 open /Applications/Doc-S.app

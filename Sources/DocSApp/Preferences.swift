@@ -10,6 +10,7 @@ final class Preferences {
         static let spacing = "docs.spacing"
         static let runningDot = "docs.runningDot"
         static let hideSystemDock = "docs.hideSystemDock"
+        static let panelOpacity = "docs.panelOpacity"
     }
 
     private let defaults = UserDefaults.standard
@@ -46,6 +47,17 @@ final class Preferences {
             return defaults.bool(forKey: Key.hideSystemDock)
         }
         set { defaults.set(newValue, forKey: Key.hideSystemDock) }
+    }
+
+    /// Прозрачность подложки панели, 0…1. Ноль — подложки нет совсем:
+    /// на экране остаются только иконки. Иконки и подписи не затрагиваются,
+    /// гасится ровно фон. По умолчанию 1 — как было до появления настройки.
+    var panelOpacity: CGFloat {
+        get {
+            if defaults.object(forKey: Key.panelOpacity) == nil { return 1 }
+            return CGFloat(min(max(defaults.double(forKey: Key.panelOpacity), 0), 1))
+        }
+        set { defaults.set(Double(min(max(newValue, 0), 1)), forKey: Key.panelOpacity) }
     }
 
 }
