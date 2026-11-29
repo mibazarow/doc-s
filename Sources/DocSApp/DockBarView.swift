@@ -47,15 +47,21 @@ final class DockBarView: NSView, NSDraggingSource {
     /// непонятно, сработал клик или нет. Пока идёт запуск, вокруг иконки
     /// бежит кольцо, а сама иконка притушена.
     private var launching: [String: (item: DockItem, since: Date)] = [:]
+    /// Кольца — слои Core Animation. Крутит их видеокарта своим ходом,
+    /// с частотой экрана (60/120 Гц), и главный поток в этом не участвует.
+    /// Перерисовывать панель покадрово не нужно вообще.
+    private var launchRings: [String: CALayer] = [:]
+    /// Таймер только для сверки с системой: запустилось ли уже приложение.
     private var launchTimer: Timer?
-    private var launchPhase: CGFloat = 0
     /// Сколько держим индикатор без подтверждения, прежде чем погасить.
     /// Это страховка от вечного кольца, а не оценка скорости запуска:
     /// тяжёлое приложение, которое грузится дольше, всё равно появится
     /// в правой части панели само.
     private let launchTimeout: TimeInterval = 30
-    /// Шаг анимации кольца: 12 кадров в секунду.
-    private let launchTick: TimeInterval = 0.08
+    /// Как часто сверяться с системой, запустилось ли приложение.
+    private let launchStateInterval: TimeInterval = 0.2
+    /// Оборот кольца, секунды.
+    private let launchSpinDuration: CFTimeInterval = 1.4
 
     /// Вызывается, когда нужно обновить высоту панели под настройки.
     var onMetricsChanged: (() -> Void)?
@@ -92,6 +98,7 @@ final class DockBarView: NSView, NSDraggingSource {
     func beginLaunching(_ item: DockItem) {
         guard item.kind == .app, launching[item.id] == nil else { return }
         launching[item.id] = (item, Date())
+        installLaunchRing(for: item)
         needsDisplay = true
         startLaunchTimer()
     }
@@ -100,55 +107,120 @@ final class DockBarView: NSView, NSDraggingSource {
     func endLaunching(forAppPath path: String) {
         let id = DockItem(path: path, kind: .app).id
         guard launching.removeValue(forKey: id) != nil else { return }
-        stopLaunchTimerIfIdle()
+        removeLaunchRing(for: id)
+        if launching.isEmpty { stopLaunchTimer() }
         needsDisplay = true
+    }
+
+    // MARK: - Кольцо запуска
+
+    /// Кольцо — слой Core Animation, а не рисунок в `draw`.
+    ///
+    /// Причина: покадровая перерисовка `NSView` упирается в главный поток
+    /// и на глаз даёт 20–30 кадров. Слой крутит видеокарта, ровно с частотой
+    /// экрана — 60, 120, сколько у монитора. Панель при этом не перерисовывается
+    /// ни разу, пока приложение грузится.
+    private func installLaunchRing(for item: DockItem) {
+        guard launchRings[item.id] == nil, let host = layer else { return }
+
+        let container = CALayer()
+        container.masksToBounds = false
+
+        let track = CAShapeLayer()
+        track.fillColor = nil
+        track.strokeColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        track.lineWidth = 1.5
+        container.addSublayer(track)
+
+        let arc = CAShapeLayer()
+        arc.fillColor = nil
+        arc.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
+        arc.lineWidth = 2
+        arc.lineCap = .round
+        // Дуга в четверть оборота: так вращение читается глазом,
+        // полное кольцо выглядело бы просто статичным кругом.
+        arc.strokeStart = 0
+        arc.strokeEnd = 0.28
+        container.addSublayer(arc)
+
+        container.setValue(track, forKey: "track")
+        container.setValue(arc, forKey: "arc")
+        host.addSublayer(container)
+        launchRings[item.id] = container
+
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0
+        spin.toValue = -2 * Double.pi
+        spin.duration = launchSpinDuration
+        spin.repeatCount = .infinity
+        spin.isRemovedOnCompletion = false
+        container.add(spin, forKey: "spin")
+
+        if let rect = lastRects[item.id] {
+            layoutLaunchRing(for: item, around: rect)
+        }
+    }
+
+    private func removeLaunchRing(for id: String) {
+        launchRings.removeValue(forKey: id)?.removeFromSuperlayer()
+    }
+
+    /// Поставить кольцо вокруг иконки. Геометрию знает только `draw`:
+    /// позиции считаются по фактической ширине панели и числу иконок.
+    private func layoutLaunchRing(for item: DockItem, around base: NSRect) {
+        guard let ring = launchRings[item.id],
+              let track = ring.value(forKey: "track") as? CAShapeLayer,
+              let arc = ring.value(forKey: "arc") as? CAShapeLayer
+        else { return }
+
+        let ringRect = base.insetBy(dx: -3, dy: -3)
+        guard ringRect.width > 1, ringRect.height > 1 else { return }
+
+        // Слой вращается вокруг своей середины, поэтому его bounds квадратные,
+        // а position — центр иконки.
+        ring.bounds = CGRect(origin: .zero, size: ringRect.size)
+        ring.position = CGPoint(x: ringRect.midX, y: ringRect.midY)
+
+        let path = CGPath(
+            ellipseIn: CGRect(x: 1, y: 1, width: ringRect.width - 2, height: ringRect.height - 2),
+            transform: nil
+        )
+        for shape in [track, arc] {
+            shape.frame = ring.bounds
+            shape.path = path
+        }
     }
 
     private func startLaunchTimer() {
         guard launchTimer == nil else { return }
-        let timer = Timer(timeInterval: launchTick, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.launchTickFired() }
+        let timer = Timer(timeInterval: launchStateInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.launchTimerFired() }
         }
         RunLoop.main.add(timer, forMode: .common)
         launchTimer = timer
     }
 
-    private func stopLaunchTimerIfIdle() {
-        guard launching.isEmpty else { return }
+    private func stopLaunchTimer() {
         launchTimer?.invalidate()
         launchTimer = nil
     }
 
-    /// Раз в кадр: поворачиваем кольцо, снимаем индикатор с тех, кто уже
-    /// запустился, и с тех, кто не уложился в отведённое время.
-    /// Событие `didLaunch` может не дойти (приложение стартует через helper,
-    /// у процесса другой путь бандла), поэтому состояние проверяем и сами.
-    private func launchTickFired() {
+    /// Раз в 0,2 с: снять кольцо с тех, кто уже запустился или не уложился
+    /// в таймаут. Событие `didLaunch` может не дойти (приложение стартует
+    /// через helper, у процесса другой путь бандла), поэтому состояние
+    /// проверяем и сами.
+    private func launchTimerFired() {
         let now = Date()
-        var finished = false
+        var changed = false
         for (id, entry) in launching {
             if AppLauncher.isRunning(entry.item) || now.timeIntervalSince(entry.since) > launchTimeout {
                 launching.removeValue(forKey: id)
-                finished = true
+                removeLaunchRing(for: id)
+                changed = true
             }
         }
-        launchPhase = (launchPhase + 0.35).truncatingRemainder(dividingBy: 2 * .pi)
-
-        // Перерисовываем не всю панель: пока кольцо крутится, меняется только
-        // оно. Полная перерисовка 12 раз в секунду дёргала бы всю панель
-        // и лишний раз опрашивала запущенные приложения.
-        if finished || launching.isEmpty {
-            needsDisplay = true
-        } else {
-            for id in launching.keys {
-                if let rect = lastRects[id] {
-                    setNeedsDisplay(rect.insetBy(dx: -6, dy: -6))
-                } else {
-                    needsDisplay = true
-                }
-            }
-        }
-        stopLaunchTimerIfIdle()
+        if changed { needsDisplay = true }
+        if launching.isEmpty { stopLaunchTimer() }
     }
 
     override var isFlipped: Bool { false }
@@ -403,44 +475,15 @@ final class DockBarView: NSView, NSDraggingSource {
         }
 
         if isLaunching {
-            drawLaunchRing(around: base)
+            // Само кольцо — слой, он крутится сам. Здесь только ставим его
+            // на место: позиции иконок знает лишь этот метод.
+            layoutLaunchRing(for: item, around: base)
         } else if showRunningDot, item.kind == .app, AppLauncher.isRunning(item) {
             let d: CGFloat = 2.5
             let dot = NSRect(x: base.midX - d / 2, y: 1, width: d, height: d)
             NSColor.white.withAlphaComponent(0.85).setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
-    }
-
-    /// Кольцо запуска вокруг иконки: еле заметная дорожка и бегущая дуга.
-    ///
-    /// Приложение, которое грузится, ещё не считается запущенным и стоит
-    /// в левой части панели. Без кольца клик по нему выглядит как «ничего
-    /// не произошло» — ровно до того момента, когда появится окно.
-    private func drawLaunchRing(around base: NSRect) {
-        let ring = base.insetBy(dx: -3, dy: -3)
-        let radius = min(ring.width, ring.height) / 2
-        let center = NSPoint(x: ring.midX, y: ring.midY)
-
-        let track = NSBezierPath()
-        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
-        track.lineWidth = 1.5
-        NSColor.white.withAlphaComponent(0.15).setStroke()
-        track.stroke()
-
-        let startDegrees = launchPhase * 180 / .pi
-        let arc = NSBezierPath()
-        arc.appendArc(
-            withCenter: center,
-            radius: radius,
-            startAngle: startDegrees,
-            endAngle: startDegrees + 100,
-            clockwise: false
-        )
-        arc.lineWidth = 2
-        arc.lineCapStyle = .round
-        NSColor.white.withAlphaComponent(0.9).setStroke()
-        arc.stroke()
     }
 
     private func drawDropIndicator(at index: Int) {

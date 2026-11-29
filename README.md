@@ -132,7 +132,10 @@ Slack, Preview — они так умеют) на обычный `activate` не
 снимается по событию `didLaunch`, по собственной проверке процесса (приложение
 может стартовать через helper с другим путём бандла) и по ошибке открытия —
 сразу, а не по таймауту. Тридцатисекундный таймаут остаётся только страховкой
-от залипания. Анимация перерисовывает область иконки, а не всю панель.
+от залипания. Кольцо — слой Core Animation: его крутит видеокарта с частотой
+экрана (60 или 120 Гц), панель за всё время запуска не перерисовывается
+ни разу, главный поток свободен. Таймер остался один и только на сверку
+с системой — четыре раза в секунду.
 
 **Правый клик — полное меню.** Скрыть, завершить, принудительно завершить,
 показать в Finder, закрепить в доке, убрать из дока. Всё, что нужно от дока, —
@@ -226,7 +229,7 @@ Slack, Preview — они так умеют) на обычный `activate` не
 запуск: правый клик → «Открыть» (или `xattr -d com.apple.quarantine Doc-S.app`).
 
 ```bash
-curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.3.0.zip
+curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.5.0.zip
 unzip Doc-S.zip -d /Applications
 xattr -dr com.apple.quarantine /Applications/Doc-S.app
 open /Applications/Doc-S.app
