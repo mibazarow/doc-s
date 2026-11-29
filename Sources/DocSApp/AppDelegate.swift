@@ -30,6 +30,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeScreens()
         startReserving()
 
+        // Ошибка открытия: кольцо запуска снимаем сразу, ждать таймаута незачем.
+        AppLauncher.onLaunchFailure = { [weak self] path in
+            guard let self else { return }
+            for dock in self.docks {
+                dock.bar.endLaunching(forAppPath: path)
+            }
+        }
+
         NSApp.setActivationPolicy(.accessory)
 
         // `Doc-S --settings` — открыть настройки сразу. Удобно, когда панель
@@ -222,6 +230,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || note.name == NSWorkspace.didTerminateApplicationNotification {
             for dock in docks {
                 dock.bar.animateMove(forAppPath: path)
+                if note.name == NSWorkspace.didLaunchApplicationNotification {
+                    dock.bar.endLaunching(forAppPath: path)
+                }
             }
         }
 

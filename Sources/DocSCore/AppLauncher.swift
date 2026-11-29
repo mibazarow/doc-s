@@ -16,14 +16,18 @@ public enum AppLauncher {
         }
     }
 
+    /// Сообщает наружу, что запуск не удался: путь приложения.
+    /// Нужен, чтобы панель сняла индикатор запуска сразу, а не ждала таймаут.
+    public static var onLaunchFailure: (@MainActor (String) -> Void)?
+
     private static func openApp(_ item: DockItem) {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         let path = item.path
         NSWorkspace.shared.openApplication(at: item.url, configuration: config) { _, error in
-            if let error {
-                NSLog("Doc-S: не удалось открыть \(path): \(error.localizedDescription)")
-            }
+            guard let error else { return }
+            NSLog("Doc-S: не удалось открыть \(path): \(error.localizedDescription)")
+            Task { @MainActor in onLaunchFailure?(path) }
         }
     }
 
