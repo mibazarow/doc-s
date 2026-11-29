@@ -97,6 +97,18 @@ Doc-S занимает нижний край **на каждом** подклю�
 Всё в `UserDefaults` (`docs.*`). Список — в
 `~/Library/Application Support/Doc-S/dock.json`.
 
+## Установка
+
+Готовый `Doc-S.app` — в [Releases](https://github.com/mibazarow/doc-s/releases).
+Приложение подписано Apple Development, но не нотаризовано, поэтому первый
+запуск: правый клик → «Открыть» (или `xattr -d com.apple.quarantine Doc-S.app`).
+
+Из исходников:
+
+```bash
+./build.sh release install
+```
+
 ## Сборка
 
 ```bash
