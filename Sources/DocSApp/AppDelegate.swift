@@ -31,6 +31,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startReserving()
 
         NSApp.setActivationPolicy(.accessory)
+
+        // `Doc-S --settings` — открыть настройки сразу. Удобно, когда панель
+        // ещё не настроена под себя, и для скриншотов документации.
+        if CommandLine.arguments.contains("--settings") {
+            DispatchQueue.main.async { [weak self] in self?.showSettings() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

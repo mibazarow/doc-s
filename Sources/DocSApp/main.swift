@@ -69,3 +69,4 @@ MainActor.assumeIsolated {
     app.setActivationPolicy(.accessory)
     app.run()
 }
+
