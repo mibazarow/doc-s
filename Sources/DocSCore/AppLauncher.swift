@@ -96,8 +96,53 @@ public enum AppLauncher {
         runningApplication(for: item)?.terminate()
     }
 
-    public static func forceQuit(_ item: DockItem) {
-        runningApplication(for: item)?.forceTerminate()
+    /// Жёстко прибить приложение — как «Принудительно завершить» в системном доке.
+    ///
+    /// `forceTerminate()` — это просьба через LaunchServices: приложение получает
+    /// SIGKILL, но только если система вообще знает о нём как о приложении. Залипшее
+    /// приложение, которое не отвечает на события, сплошь и рядом остаётся жить:
+    /// процесс висит, иконка не гаснет, повторный клик ничего не делает. Поэтому
+    /// после `forceTerminate()` проверяем, жив ли процесс, и добиваем его сами —
+    /// по pid и по всем процессам с тем же bundle id (у Chrome, Slack и подобных
+    /// после родителя остаются helper-процессы с тем же идентификатором).
+    ///
+    /// Возвращает `true`, если после вызова не осталось ни одного живого процесса.
+    @discardableResult
+    public static func forceQuit(_ item: DockItem) -> Bool {
+        guard item.kind == .app else { return false }
+
+        var pids = Set<pid_t>()
+        if let bundleID = item.bundleIdentifier {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+                pids.insert(app.processIdentifier)
+            }
+        }
+        let path = item.url.standardizedFileURL.path
+        for app in NSWorkspace.shared.runningApplications
+        where app.bundleURL?.standardizedFileURL.path == path {
+            pids.insert(app.processIdentifier)
+        }
+        pids.remove(0)
+        guard !pids.isEmpty else { return true }
+
+        if let app = runningApplication(for: item) {
+            app.forceTerminate()
+        }
+        for pid in pids { kill(pid, SIGKILL) }
+
+        // SIGKILL не мгновенный: ядро снимает процесс асинхронно. Даём ему долю
+        // секунды, иначе панель успеет нарисовать иконку ещё живой.
+        for _ in 0..<20 {
+            if !pids.contains(where: isAlive) { return true }
+            usleep(25_000)
+        }
+        // Второй заход: то, что успело перезапуститься или было пропущено.
+        for pid in pids where isAlive(pid) { kill(pid, SIGKILL) }
+        return !pids.contains(where: isAlive)
+    }
+
+    private static func isAlive(_ pid: pid_t) -> Bool {
+        kill(pid, 0) == 0
     }
 
     public static func revealInFinder(_ item: DockItem) {

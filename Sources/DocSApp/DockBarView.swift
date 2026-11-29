@@ -634,6 +634,16 @@ final class DockBarView: NSView, NSDraggingSource {
                 quit.target = self
                 quit.tag = i
                 menu.addItem(quit)
+
+                let force = NSMenuItem(
+                    title: "Принудительно завершить",
+                    action: #selector(menuForceQuit(_:)),
+                    keyEquivalent: "q"
+                )
+                force.keyEquivalentModifierMask = [.command, .option]
+                force.target = self
+                force.tag = i
+                menu.addItem(force)
             }
 
             menu.addItem(.separator())
@@ -691,6 +701,37 @@ final class DockBarView: NSView, NSDraggingSource {
         let placed = placements()
         guard sender.tag < placed.count else { return }
         AppLauncher.quit(placed[sender.tag].slot.item)
+    }
+
+    /// Жёсткое убивание — как «Принудительно завершить» в системном доке.
+    /// Спрашиваем один раз: несохранённые данные при этом теряются без возврата.
+    @objc private func menuForceQuit(_ sender: NSMenuItem) {
+        let placed = placements()
+        guard sender.tag < placed.count else { return }
+        let item = placed[sender.tag].slot.item
+
+        let alert = NSAlert()
+        alert.messageText = "Принудительно завершить «\(item.name)»?"
+        alert.informativeText = "Приложение будет убито сразу, без запроса на сохранение. "
+            + "Несохранённые данные потеряются."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Завершить")
+        alert.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let ok = AppLauncher.forceQuit(item)
+        if !ok {
+            let fail = NSAlert()
+            fail.messageText = "«\(item.name)» не завершилось"
+            fail.informativeText = "Процесс остался жив даже после SIGKILL — "
+                + "скорее всего, он защищён системой или принадлежит другому пользователю."
+            fail.alertStyle = .warning
+            fail.addButton(withTitle: "Ок")
+            fail.runModal()
+        }
+        needsDisplay = true
+        onMetricsChanged?()
     }
 
     @objc private func menuReveal(_ sender: NSMenuItem) {
