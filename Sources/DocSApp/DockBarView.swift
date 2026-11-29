@@ -4,8 +4,8 @@ import DocSCore
 /// Панель дока на всю ширину экрана.
 ///
 /// Слева — закреплённые приложения, которые сейчас не запущены (Finder всегда
-/// первым). Правее — всё запущенное. У правого края — папки Загрузки, Рабочий
-/// стол, Документы и Корзина, отделённые вертикальной чертой.
+/// первым). Правее — всё запущенное. У правого края, всегда прижата к нему —
+/// Корзина.
 final class DockBarView: NSView, NSDraggingSource {
 
     static let itemPasteboardType = NSPasteboard.PasteboardType("com.mb.docs.dockitem")
@@ -81,9 +81,9 @@ final class DockBarView: NSView, NSDraggingSource {
     private let nameTagHeight: CGFloat = 19
     /// Задержка перед показом названия при наведении.
     private let tooltipDelay: TimeInterval = 1.0
-    /// Ширина полосы-разделителя и отступы вокруг неё.
-    private let dividerWidth: CGFloat = 1
-    private let dividerGap: CGFloat = 9
+    /// Отступ между запущенными приложениями и корзиной у правого края.
+    /// Разделительной полосы нет: корзина просто стоит последней.
+    private let trashGap: CGFloat = 9
 
     init(store: DockStore) {
         self.store = store
@@ -247,7 +247,9 @@ final class DockBarView: NSView, NSDraggingSource {
         item.bundleIdentifier == "com.apple.finder" || item.name == "Finder"
     }
 
-    /// Папки и корзина у правого края.
+    /// Правая часть у края: корзина, а перед ней — папки, если их перетащили
+    /// в панель руками. По умолчанию папок нет: Загрузки, Рабочий стол и
+    /// Документы больше не подставляются, разделителя тоже нет.
     private var trailingItems: [DockItem] {
         store.items.filter { $0.kind == .folder || $0.kind == .trash }
     }
@@ -302,18 +304,18 @@ final class DockBarView: NSView, NSDraggingSource {
 
     private var step: CGFloat { max(iconSize + spacing, 1) }
 
-    /// Ширина группы папок вместе с разделителем.
+    /// Ширина группы у правого края (корзина).
     private var trailingGroupWidth: CGFloat {
         let count = trailingItems.count
         guard count > 0 else { return 0 }
         return CGFloat(count) * step - spacing
     }
 
-    /// Правый предел для запущенных приложений: дальше начинаются папки.
+    /// Правый предел для запущенных приложений: дальше начинается корзина.
     private var runningRightLimit: CGFloat {
         let trailing = trailingGroupWidth
         guard trailing > 0 else { return bounds.maxX - sidePadding }
-        return bounds.maxX - sidePadding - trailing - dividerGap * 2 - dividerWidth
+        return bounds.maxX - sidePadding - trailing - trashGap
     }
 
     /// Ширина, отведённая левой стороне.
@@ -394,11 +396,8 @@ final class DockBarView: NSView, NSDraggingSource {
         return result
     }
 
-    /// Где рисовать разделитель между запущенными и папками.
-    private var dividerX: CGFloat? {
-        guard !trailingItems.isEmpty, !runningItems().isEmpty else { return nil }
-        return bounds.maxX - sidePadding - trailingGroupWidth - dividerGap - dividerWidth / 2
-    }
+    /// Разделителя между запущенными и корзиной нет: корзина просто стоит
+    /// у правого края.
 
     private func index(at point: NSPoint) -> Int? {
         for (i, placed) in placements().enumerated()
@@ -446,26 +445,11 @@ final class DockBarView: NSView, NSDraggingSource {
             drawItem(entry)
         }
 
-        drawDivider()
-
         if let drop = dropIndex {
             drawDropIndicator(at: drop)
         }
 
 
-    }
-
-    private func drawDivider() {
-        guard let x = dividerX else { return }
-        let height = min(bounds.height - 6, iconSize + 14)
-        let rect = NSRect(x: x, y: (bounds.height - height) / 2, width: dividerWidth, height: height)
-        let gradient = NSGradient(colors: [
-            NSColor.white.withAlphaComponent(0.0),
-            NSColor.white.withAlphaComponent(0.45),
-            NSColor.white.withAlphaComponent(0.45),
-            NSColor.white.withAlphaComponent(0.0),
-        ])
-        gradient?.draw(in: rect, angle: 90)
     }
 
     private func drawItem(_ entry: Placed) {

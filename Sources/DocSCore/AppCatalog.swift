@@ -165,7 +165,6 @@ public enum AppCatalog {
         }
         let picked = starterNames.compactMap { byName[$0] }
         var result = picked.isEmpty ? Array(everything.prefix(12)) : picked
-        result += DockItem.defaultFolders().filter { $0.exists }
         result.append(DockItem.trash())
         return result
     }

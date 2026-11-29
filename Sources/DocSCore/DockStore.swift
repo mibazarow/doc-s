@@ -23,17 +23,8 @@ public struct DockItem: Codable, Hashable, Identifiable {
         self.kind = kind
     }
 
-    /// Закреплённые папки: Загрузки, Рабочий стол, Документы.
-    public static func defaultFolders() -> [DockItem] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
-            DockItem(path: home.appendingPathComponent("Downloads").path, kind: .folder),
-            DockItem(path: home.appendingPathComponent("Desktop").path, kind: .folder),
-            DockItem(path: home.appendingPathComponent("Documents").path, kind: .folder),
-        ]
-    }
-
-    /// Корзина пользователя.
+    /// Корзина пользователя. Единственный элемент, который панель добавляет
+    /// сама: папок Загрузки, Рабочий стол и Документы в ней больше нет.
     public static func trash() -> DockItem {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return DockItem(path: home.appendingPathComponent(".Trash").path, kind: .trash)
@@ -127,7 +118,7 @@ public final class DockStore {
 
     public var storageURL: URL { fileURL }
 
-    /// Приложения, папки и корзина — без служебных хвостов.
+    /// Только приложения: папок в панели больше нет.
     public var apps: [DockItem] { items.filter { $0.kind == .app } }
 
     public func load() {
@@ -143,16 +134,16 @@ public final class DockStore {
         if items.isEmpty {
             items = AppCatalog.defaultItems()
         }
-        // Миграция старого файла (без kind, без папок) сохраняется сразу.
+        // Миграция старого файла (без kind, с папками) сохраняется сразу.
         save()
     }
 
-    /// Папки и корзина всегда присутствуют и всегда в конце списка,
+    /// Список приводится к виду: приложения, в конце корзина. Папки из старых
+    /// файлов выбрасываются — в панели их больше нет, только приложения и корзина.
     /// Finder — всегда первым: он не выгружается и в системном доке
     /// хранится отдельной плиткой, поэтому в списке приложений его может не быть.
     private func ensureTrailingItems() {
         var apps = items.filter { $0.kind == .app }
-        var folders = items.filter { $0.kind == .folder }
 
         if !apps.contains(where: { $0.bundleIdentifier == "com.apple.finder" }) {
             let finderPath = "/System/Library/CoreServices/Finder.app"
@@ -161,18 +152,13 @@ public final class DockStore {
             }
         }
 
-        for folder in DockItem.defaultFolders() where !folders.contains(where: { $0.path == folder.path }) {
-            folders.append(folder)
-        }
-        folders = folders.filter { $0.exists }
-
         // Finder всегда первый слева: выносим его в начало, остальной порядок не трогаем.
         if let finderIndex = apps.firstIndex(where: { $0.name == "Finder" }), finderIndex > 0 {
             let finder = apps.remove(at: finderIndex)
             apps.insert(finder, at: 0)
         }
 
-        var result = apps + folders
+        var result = apps
         if !result.contains(where: { $0.kind == .trash }) {
             result.append(DockItem.trash())
         }
