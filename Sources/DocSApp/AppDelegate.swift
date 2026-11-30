@@ -128,7 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .target = self
         menu.addItem(withTitle: "Добавить приложение…", action: #selector(addApp), keyEquivalent: "")
             .target = self
-        menu.addItem(withTitle: "Пересканировать приложения", action: #selector(rescan), keyEquivalent: "")
+        menu.addItem(withTitle: "Обновить список", action: #selector(reloadList), keyEquivalent: "")
+            .target = self
+        menu.addItem(withTitle: "Состав как в системном доке", action: #selector(syncWithSystemDock), keyEquivalent: "")
             .target = self
         menu.addItem(.separator())
 
@@ -280,23 +282,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func rescan() {
-        // Список перечитываем сразу, а по диску ходим в фоне: обход
-        // /Applications и разбор бандлов иначе подвешивает панель.
+    @objc private func reloadList() {
+        // Никакого обхода диска: состав панели — это ровно то, что закреплено
+        // в штатном доке macOS. Перечитываем dock.json (там мог появиться
+        // порядок, изменённый перетаскиванием) и перерисовываем панели.
         store.load()
         for dock in docks { dock.bar.needsDisplay = true }
         applyPreferences()
+    }
 
-        AppCatalog.scanInBackground { [weak self] found in
-            guard let self else { return }
-            // Добавляем только то, чего в списке нет: порядок пользователя не трогаем.
-            let known = Set(self.store.items.map(\.path))
-            for item in found where !known.contains(item.path) {
-                self.store.add(item)
-            }
-            for dock in self.docks { dock.bar.needsDisplay = true }
-            self.applyPreferences()
-        }
+    /// Разовая синхронизация с системным доком: панель показывает то же, что
+    /// закреплено в штатном доке. Ручные добавления в панели снимаются —
+    /// единственный источник правды теперь системный док.
+    @objc private func syncWithSystemDock() {
+        store.syncWithSystemDock()
+        for dock in docks { dock.bar.needsDisplay = true }
+        applyPreferences()
     }
 
     @objc private func quit() {

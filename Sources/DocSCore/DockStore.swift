@@ -13,14 +13,26 @@ public struct DockItem: Codable, Hashable, Identifiable {
 
     public var id: String { "\(kind.rawValue):\(path)" }
 
-    /// Абсолютный путь к .app или к папке.
+    /// Абсолютный путь к .app или к папке. Хранится без хвостового слеша:
+    /// `/Applications/X.app/` и `/Applications/X.app` — один и тот же элемент,
+    /// иначе сравнение по пути плодит дубли.
     public var path: String
 
     public var kind: Kind
 
     public init(path: String, kind: Kind = .app) {
-        self.path = path
+        self.path = DockItem.normalized(path)
         self.kind = kind
+    }
+
+    /// Приводит путь к одному виду: убирает хвостовой слеш у каталогов.
+    static func normalized(_ raw: String) -> String {
+        guard raw.count > 1, raw.hasSuffix("/") else { return raw }
+        var trimmed = raw
+        while trimmed.count > 1, trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
     }
 
     /// Корзина пользователя. Единственный элемент, который панель добавляет
@@ -38,7 +50,7 @@ public struct DockItem: Codable, Hashable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        path = try container.decode(String.self, forKey: .path)
+        path = DockItem.normalized(try container.decode(String.self, forKey: .path))
         kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .app
     }
 
@@ -130,6 +142,7 @@ public final class DockStore {
             return
         }
         items = decoded.filter { $0.exists || $0.kind == .trash }
+        keepOnlyPinnedApps()
         ensureTrailingItems()
         if items.isEmpty {
             items = AppCatalog.defaultItems()
@@ -143,7 +156,13 @@ public final class DockStore {
     /// Finder — всегда первым: он не выгружается и в системном доке
     /// хранится отдельной плиткой, поэтому в списке приложений его может не быть.
     private func ensureTrailingItems() {
-        var apps = items.filter { $0.kind == .app }
+        var apps: [DockItem] = []
+        var seen = Set<String>()
+        for item in items where item.kind == .app {
+            guard !seen.contains(item.path) else { continue }
+            seen.insert(item.path)
+            apps.append(item)
+        }
 
         if !apps.contains(where: { $0.bundleIdentifier == "com.apple.finder" }) {
             let finderPath = "/System/Library/CoreServices/Finder.app"
@@ -170,6 +189,43 @@ public final class DockStore {
         try? data.write(to: fileURL, options: .atomic)
     }
 
+    /// Приложения, которые пользователь добавил в панель руками. Хранятся
+    /// отдельно от системного дока: панель показывает системный док плюс вот
+    /// это, и ничего сверх — обход диска в список больше не попадает.
+    private static let manualPinsKey = "docs.manualPins"
+
+    private var manualPins: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: Self.manualPinsKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: Self.manualPinsKey) }
+    }
+
+    /// Оставляет в панели только то, что действительно закреплено: приложения
+    /// из штатного дока macOS и добавленные в панель руками. Всё остальное —
+    /// следы пересканирования, которое тащило весь `/System` и `/Applications`.
+    private func keepOnlyPinnedApps() {
+        let systemPinned = Set(AppCatalog.systemDockApps().map(\.path))
+        let manual = manualPins
+        var seen = Set<String>()
+        var kept: [DockItem] = []
+        for item in items where item.kind == .app {
+            guard !seen.contains(item.path) else { continue }
+            guard systemPinned.contains(item.path) || manual.contains(item.path) else { continue }
+            seen.insert(item.path)
+            kept.append(item)
+        }
+        items = kept
+    }
+
+    /// Состав панели приводится к штатному доку macOS: те же приложения и тот
+    /// же порядок. Ручные добавления снимаются — источник правды один.
+    public func syncWithSystemDock() {
+        let pinned = AppCatalog.systemDockApps()
+        guard !pinned.isEmpty else { return }
+        items = pinned
+        ensureTrailingItems()
+        save()
+    }
+
     public func add(_ item: DockItem) {
         guard !items.contains(where: { $0.id == item.id }) else { return }
         // Новые приложения встают перед папками.
@@ -178,10 +234,16 @@ public final class DockStore {
         } else {
             items.append(item)
         }
+        if item.kind == .app {
+            manualPins.insert(item.path)
+        }
         save()
     }
 
     public func remove(id: String) {
+        if let item = items.first(where: { $0.id == id }), item.kind == .app {
+            manualPins.remove(item.path)
+        }
         items.removeAll { $0.id == id }
         save()
     }

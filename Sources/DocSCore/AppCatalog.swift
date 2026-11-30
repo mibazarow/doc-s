@@ -155,16 +155,51 @@ public enum AppCatalog {
         "System Settings",
     ]
 
+    /// Приложения, закреплённые в штатном доке macOS, в том порядке, в котором
+    /// они там лежат. Это единственный источник состава панели: обход диска
+    /// притаскивал в док весь `/System` и всё, что нашлось в подпапках.
+    public static func systemDockApps() -> [DockItem] {
+        guard let tiles = CFPreferencesCopyAppValue(
+            "persistent-apps" as CFString,
+            "com.apple.dock" as CFString
+        ) as? [[String: Any]] else { return [] }
+
+        var seen = Set<String>()
+        var result: [DockItem] = []
+
+        for tile in tiles {
+            guard let tileData = tile["tile-data"] as? [String: Any],
+                  let fileData = tileData["file-data"] as? [String: Any],
+                  let urlString = fileData["_CFURLString"] as? String,
+                  let url = URL(string: urlString), url.isFileURL
+            else { continue }
+
+            let path = url.standardizedFileURL.path
+            guard path.hasSuffix(".app") else { continue }
+            guard isApplicationBundle(URL(fileURLWithPath: path)) else { continue }
+
+            let item = DockItem(path: path)
+            guard !seen.contains(item.path) else { continue }
+            seen.insert(item.path)
+            result.append(item)
+        }
+
+        return result
+    }
+
     /// Стартовый набор дока: фиксированный список, если приложения на месте.
     /// Папки Загрузки/Рабочий стол/Документы и Корзина добавляются всегда в конце.
     public static func defaultItems() -> [DockItem] {
-        let everything = scan(includeSubfolders: true)
-        var byName: [String: DockItem] = [:]
-        for item in everything {
-            if byName[item.name] == nil { byName[item.name] = item }
+        var result = systemDockApps()
+        if result.isEmpty {
+            let everything = scan(includeSubfolders: false)
+            var byName: [String: DockItem] = [:]
+            for item in everything where byName[item.name] == nil {
+                byName[item.name] = item
+            }
+            let picked = starterNames.compactMap { byName[$0] }
+            result = picked.isEmpty ? Array(everything.prefix(12)) : picked
         }
-        let picked = starterNames.compactMap { byName[$0] }
-        var result = picked.isEmpty ? Array(everything.prefix(12)) : picked
         result.append(DockItem.trash())
         return result
     }
