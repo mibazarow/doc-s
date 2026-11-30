@@ -13,7 +13,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var docks: [Dock] = []
     private var settingsController: SettingsWindowController?
-    private var statusItem: NSStatusItem?
     private let reserver = ScreenReserver()
     private var reserveTimer: Timer?
 
@@ -23,7 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         DockSuppressor.installSignalHandlers()
         DockSuppressor.reconcile(enabled: prefs.hideSystemDock)
-        buildStatusItem()
         buildDocks()
         applyPreferences()
         observeWorkspace()
@@ -100,6 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bar.onOpenSettings = { [weak self] in
                 self?.showSettings()
             }
+            bar.onReloadList = { [weak self] in
+                self?.reloadList()
+            }
+            bar.onSyncWithSystemDock = { [weak self] in
+                self?.syncWithSystemDock()
+            }
             // Точную высоту под ширину экрана посчитает applyPreferences:
             // у разных мониторов ширина разная, а ряд может не влезть.
             window.contentView = bar
@@ -115,48 +119,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.orderFrontRegardless()
             docks.append(Dock(window: window, bar: bar, displayID: ScreenReserver.displayID(of: screen)))
         }
-    }
-
-    private func buildStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(
-            systemSymbolName: "square.grid.2x2",
-            accessibilityDescription: "Doc-S"
-        )
-        let menu = NSMenu()
-        menu.addItem(withTitle: "Настройки…", action: #selector(showSettings), keyEquivalent: "")
-            .target = self
-        menu.addItem(withTitle: "Добавить приложение…", action: #selector(addApp), keyEquivalent: "")
-            .target = self
-        menu.addItem(withTitle: "Обновить список", action: #selector(reloadList), keyEquivalent: "")
-            .target = self
-        menu.addItem(withTitle: "Состав как в системном доке", action: #selector(syncWithSystemDock), keyEquivalent: "")
-            .target = self
-        menu.addItem(.separator())
-
-        let suppress = menu.addItem(
-            withTitle: "Скрывать системный Dock",
-            action: #selector(toggleSystemDock),
-            keyEquivalent: ""
-        )
-        suppress.target = self
-        suppress.state = prefs.hideSystemDock ? .on : .off
-        systemDockToggle = suppress
-
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Выход", action: #selector(quit), keyEquivalent: "q")
-            .target = self
-        item.menu = menu
-        statusItem = item
-    }
-
-    /// Пункт меню держим, чтобы обновлять его галочку.
-    private weak var systemDockToggle: NSMenuItem?
-
-    @objc private func toggleSystemDock() {
-        prefs.hideSystemDock.toggle()
-        systemDockToggle?.state = prefs.hideSystemDock ? .on : .off
-        DockSuppressor.reconcile(enabled: prefs.hideSystemDock)
     }
 
     // MARK: - Геометрия окна
@@ -267,21 +229,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsController?.window?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func addApp() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK {
-            for url in panel.urls {
-                store.add(DockItem(path: url.standardizedFileURL.path))
-            }
-            for dock in docks { dock.bar.needsDisplay = true }
-            applyPreferences()
-        }
-    }
-
     @objc private func reloadList() {
         // Никакого обхода диска: состав панели — это ровно то, что закреплено
         // в штатном доке macOS. Перечитываем dock.json (там мог появиться
@@ -298,9 +245,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.syncWithSystemDock()
         for dock in docks { dock.bar.needsDisplay = true }
         applyPreferences()
-    }
-
-    @objc private func quit() {
-        NSApp.terminate(nil)
     }
 }

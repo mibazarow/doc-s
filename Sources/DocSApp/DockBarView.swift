@@ -24,6 +24,7 @@ final class DockBarView: NSView, NSDraggingSource {
     private let store: DockStore
     private var hoverIndex: Int?
     private var dropIndex: Int?
+    private var dropTargetIndex: Int?
     private var pressedIndex: Int?
     private var mouseDownPoint: NSPoint?
     private var dragStarted = false
@@ -32,10 +33,8 @@ final class DockBarView: NSView, NSDraggingSource {
     private var lastRects: [String: NSRect] = [:]
     /// Элементы, которые сейчас летят: их не рисуем, пока летит снимок.
     private var flyingPaths: Set<String> = []
-    private var flyingViews: [String: NSImageView] = [:]
 
     /// Подсказка с названием появляется через секунду после наведения.
-    private var hoverSince: Date?
     private var tooltipTimer: Timer?
     private var tooltipWindow: DockTooltipWindow?
 
@@ -67,6 +66,10 @@ final class DockBarView: NSView, NSDraggingSource {
     var onMetricsChanged: (() -> Void)?
     /// Меню настроек открывает AppDelegate.
     var onOpenSettings: (() -> Void)?
+    /// Общие пункты меню (правая кнопка в пустом месте панели) обслуживает
+    /// AppDelegate: только он знает про все панели на всех экранах.
+    var onReloadList: (() -> Void)?
+    var onSyncWithSystemDock: (() -> Void)?
 
     // Настройки внешнего вида
     var iconSize: CGFloat = 23 { didSet { needsDisplay = true } }
@@ -78,7 +81,6 @@ final class DockBarView: NSView, NSDraggingSource {
 
     private let sidePadding: CGFloat = 7
     private let dotArea: CGFloat = 3.5
-    private let nameTagHeight: CGFloat = 19
     /// Задержка перед показом названия при наведении.
     private let tooltipDelay: TimeInterval = 1.0
     /// Отступ между запущенными приложениями и корзиной у правого края.
@@ -247,9 +249,8 @@ final class DockBarView: NSView, NSDraggingSource {
         item.bundleIdentifier == "com.apple.finder" || item.name == "Finder"
     }
 
-    /// Правая часть у края: корзина, а перед ней — папки, если их перетащили
-    /// в панель руками. По умолчанию папок нет: Загрузки, Рабочий стол и
-    /// Документы больше не подставляются, разделителя тоже нет.
+    /// Правая часть у края: корзина. Папки остаются в формате `dock.json`
+    /// (старые файлы), но добавить их в панель больше нельзя.
     private var trailingItems: [DockItem] {
         store.items.filter { $0.kind == .folder || $0.kind == .trash }
     }
@@ -441,6 +442,13 @@ final class DockBarView: NSView, NSDraggingSource {
         }
         lastRects = rects
 
+        // Подсветка приложения, в которое упадёт перетаскиваемый файл.
+        if let target = dropTargetIndex, target < placed.count {
+            let r = placed[target].rect.insetBy(dx: -4, dy: -4)
+            NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+            NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
+        }
+
         for entry in placed where !flyingPaths.contains(entry.slot.item.id) {
             drawItem(entry)
         }
@@ -448,8 +456,6 @@ final class DockBarView: NSView, NSDraggingSource {
         if let drop = dropIndex {
             drawDropIndicator(at: drop)
         }
-
-
     }
 
     private func drawItem(_ entry: Placed) {
@@ -517,7 +523,6 @@ final class DockBarView: NSView, NSDraggingSource {
         addSubview(flying)
 
         flyingPaths.insert(id)
-        flyingViews[id] = flying
         needsDisplay = true
 
         NSAnimationContext.runAnimationGroup { context in
@@ -527,7 +532,6 @@ final class DockBarView: NSView, NSDraggingSource {
         } completionHandler: { [weak self] in
             guard let self else { return }
             flying.removeFromSuperview()
-            self.flyingViews.removeValue(forKey: id)
             self.flyingPaths.remove(id)
             self.needsDisplay = true
         }
@@ -551,14 +555,12 @@ final class DockBarView: NSView, NSDraggingSource {
         let newHover = index(at: point)
         guard newHover != hoverIndex else { return }
         hoverIndex = newHover
-        hoverSince = newHover == nil ? nil : Date()
         hideTooltip()
         scheduleTooltip()
     }
 
     override func mouseExited(with event: NSEvent) {
         hoverIndex = nil
-        hoverSince = nil
         tooltipTimer?.invalidate()
         tooltipTimer = nil
         hideTooltip()
@@ -632,12 +634,7 @@ final class DockBarView: NSView, NSDraggingSource {
 
         switch item.kind {
         case .app:
-            // Клик по незапущенному приложению: показываем кольцо сразу,
-            // не дожидаясь, пока процесс реально появится в системе.
-            if !AppLauncher.isRunning(item) {
-                beginLaunching(item)
-            }
-            AppLauncher.activateOrOpen(item)
+            launch(item)
         case .folder, .trash:
             // Как в системном доке: клик по папке раскрывает её содержимое.
             let menu = buildContentMenu(for: item)
@@ -823,16 +820,33 @@ final class DockBarView: NSView, NSDraggingSource {
                 menu.addItem(pin)
             }
 
-            menu.addItem(.separator())
+            return menu
         }
+
+        // Правая кнопка в пустом месте панели: общее меню приложения.
+        // Иконки в системном меню нет — всё живёт здесь.
+        let settings = NSMenuItem(title: "Настройки…", action: #selector(menuSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
 
         let add = NSMenuItem(title: "Добавить приложение…", action: #selector(menuAdd), keyEquivalent: "")
         add.target = self
         menu.addItem(add)
 
-        let settings = NSMenuItem(title: "Настройки…", action: #selector(menuSettings), keyEquivalent: ",")
-        settings.target = self
-        menu.addItem(settings)
+        let reload = NSMenuItem(title: "Обновить список", action: #selector(menuReloadList), keyEquivalent: "")
+        reload.target = self
+        menu.addItem(reload)
+
+        let sync = NSMenuItem(title: "Состав как в системном доке", action: #selector(menuSyncWithSystemDock), keyEquivalent: "")
+        sync.target = self
+        menu.addItem(sync)
+
+        menu.addItem(.separator())
+
+        let suppress = NSMenuItem(title: "Скрывать системный Dock", action: #selector(menuToggleSystemDock), keyEquivalent: "")
+        suppress.target = self
+        suppress.state = Preferences.shared.hideSystemDock ? .on : .off
+        menu.addItem(suppress)
 
         menu.addItem(.separator())
 
@@ -846,8 +860,13 @@ final class DockBarView: NSView, NSDraggingSource {
     @objc private func menuOpen(_ sender: NSMenuItem) {
         let placed = placements()
         guard sender.tag < placed.count else { return }
-        let item = placed[sender.tag].slot.item
-        if item.kind == .app, !AppLauncher.isRunning(item) {
+        launch(placed[sender.tag].slot.item)
+    }
+
+    /// Клик по незапущенному приложению: показываем кольцо сразу,
+    /// не дожидаясь, пока процесс реально появится в системе.
+    private func launch(_ item: DockItem) {
+        if !AppLauncher.isRunning(item) {
             beginLaunching(item)
         }
         AppLauncher.activateOrOpen(item)
@@ -964,6 +983,20 @@ final class DockBarView: NSView, NSDraggingSource {
         onOpenSettings?()
     }
 
+    @objc private func menuReloadList() {
+        onReloadList?()
+    }
+
+    @objc private func menuSyncWithSystemDock() {
+        onSyncWithSystemDock?()
+    }
+
+    @objc private func menuToggleSystemDock() {
+        let prefs = Preferences.shared
+        prefs.hideSystemDock.toggle()
+        DockSuppressor.reconcile(enabled: prefs.hideSystemDock)
+    }
+
     @objc private func menuQuitApp() {
         NSApp.terminate(nil)
     }
@@ -985,29 +1018,57 @@ final class DockBarView: NSView, NSDraggingSource {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        .move
+        updateDropState(for: sender)
+        return .move
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        updateDropState(for: sender)
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearDropState()
+    }
+
+    /// Куда смотрит курсор при перетаскивании: иконка приложения под ним
+    /// (тогда дроп откроет перетаскиваемое в этом приложении) или пустое
+    /// место панели (тогда элемент добавляется в док).
+    private func updateDropState(for sender: NSDraggingInfo) {
         let point = convert(sender.draggingLocation, from: nil)
+        // Внутреннее перетаскивание — только смена порядка, цель не нужна.
+        let isInternal = sender.draggingPasteboard
+            .availableType(from: [DockBarView.itemPasteboardType]) != nil
+
+        if !isInternal, let idx = index(at: point) {
+            let placed = placements()
+            if idx < placed.count, placed[idx].slot.item.kind == .app {
+                if dropTargetIndex != idx || dropIndex != nil {
+                    dropTargetIndex = idx
+                    dropIndex = nil
+                    needsDisplay = true
+                }
+                return
+            }
+        }
+
+        dropTargetIndex = nil
         let newIndex = insertionIndex(for: point)
         if dropIndex != newIndex {
             dropIndex = newIndex
             needsDisplay = true
         }
-        return .move
     }
 
-    override func draggingExited(_ sender: NSDraggingInfo?) {
+    private func clearDropState() {
+        guard dropIndex != nil || dropTargetIndex != nil else { return }
         dropIndex = nil
+        dropTargetIndex = nil
         needsDisplay = true
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        defer {
-            dropIndex = nil
-            needsDisplay = true
-        }
+        defer { clearDropState() }
         let point = convert(sender.draggingLocation, from: nil)
 
         // Перетаскивание внутри дока.
@@ -1025,11 +1086,37 @@ final class DockBarView: NSView, NSDraggingSource {
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !urls.isEmpty else { return false }
 
-        for url in urls {
-            let isApp = url.pathExtension == "app"
-            store.add(DockItem(path: url.standardizedFileURL.path, kind: isApp ? .app : .folder))
+        // Дроп на иконку приложения — открыть перетаскиваемое в нём,
+        // как в системном доке. Ничего не закрепляется.
+        if let idx = index(at: point) {
+            let placed = placements()
+            if idx < placed.count {
+                let target = placed[idx].slot.item
+                if target.kind == .app, target.exists {
+                    open(urls, with: target)
+                    return true
+                }
+            }
+        }
+
+        // Пустое место панели: добавляются только приложения. Папки и файлы
+        // не закрепляются — в панели их нет.
+        for url in urls where url.pathExtension == "app" {
+            store.add(DockItem(path: url.standardizedFileURL.path, kind: .app))
         }
         onMetricsChanged?()
         return true
+    }
+
+    private func open(_ urls: [URL], with app: DockItem) {
+        if !AppLauncher.isRunning(app) {
+            beginLaunching(app)
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open(urls, withApplicationAt: app.url, configuration: config) { _, error in
+            guard let error else { return }
+            NSLog("Doc-S: не удалось открыть в \(app.name): \(error.localizedDescription)")
+        }
     }
 }

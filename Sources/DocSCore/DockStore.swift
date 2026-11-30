@@ -116,7 +116,6 @@ public final class DockStore {
     public static let shared = DockStore()
 
     private let fileURL: URL
-    private let fm = FileManager.default
     private(set) public var items: [DockItem] = []
 
     public init(fileURL: URL? = nil) {
@@ -127,11 +126,6 @@ public final class DockStore {
         self.fileURL = fileURL ?? support.appendingPathComponent("dock.json")
         load()
     }
-
-    public var storageURL: URL { fileURL }
-
-    /// Только приложения: папок в панели больше нет.
-    public var apps: [DockItem] { items.filter { $0.kind == .app } }
 
     public func load() {
         guard let data = try? Data(contentsOf: fileURL),
@@ -254,11 +248,5 @@ public final class DockStore {
         let item = items.remove(at: from)
         items.insert(item, at: clampedTo)
         save()
-    }
-
-    /// Индекс элемента по bundle identifier (для подсветки запущенных).
-    public func index(ofBundle id: String?) -> Int? {
-        guard let id else { return nil }
-        return items.firstIndex { $0.bundleIdentifier == id }
     }
 }

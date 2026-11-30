@@ -150,12 +150,7 @@ public enum AppLauncher {
     }
 
     public static func revealInFinder(_ item: DockItem) {
-        switch item.kind {
-        case .app:
-            NSWorkspace.shared.activateFileViewerSelecting([item.url])
-        case .folder, .trash:
-            NSWorkspace.shared.activateFileViewerSelecting([item.url])
-        }
+        NSWorkspace.shared.activateFileViewerSelecting([item.url])
     }
 
     /// Очистить корзину, вернув количество удалённых объектов.

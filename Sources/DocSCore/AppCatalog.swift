@@ -20,12 +20,6 @@ final class PathCache<Value> {
         return made
     }
 
-    func remove(_ key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        storage.removeValue(forKey: key)
-    }
-
     func store(_ value: Value, for key: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -126,18 +120,6 @@ public enum AppCatalog {
         }
     }
 
-    /// Скан в фоне: обход диска не должен подвешивать панель.
-    /// Результат приходит на главный поток.
-    public static func scanInBackground(
-        includeSubfolders: Bool = true,
-        completion: @escaping ([DockItem]) -> Void
-    ) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let items = scan(includeSubfolders: includeSubfolders)
-            DispatchQueue.main.async { completion(items) }
-        }
-    }
-
     /// Имена, которые попадают в док при первом запуске.
     /// Порядок сохраняется, отсутствующие пропускаются.
     public static let starterNames = [
@@ -187,8 +169,9 @@ public enum AppCatalog {
         return result
     }
 
-    /// Стартовый набор дока: фиксированный список, если приложения на месте.
-    /// Папки Загрузки/Рабочий стол/Документы и Корзина добавляются всегда в конце.
+    /// Стартовый набор дока: состав системного дока, если он читается,
+    /// иначе фиксированный список приложений, которые нашлись на диске.
+    /// Корзина добавляется всегда в конце.
     public static func defaultItems() -> [DockItem] {
         var result = systemDockApps()
         if result.isEmpty {
