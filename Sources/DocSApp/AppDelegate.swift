@@ -186,9 +186,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func appStateChanged(_ note: Notification) {
-        // Перед перерисовкой снимаем старые позиции: по ним поедет анимация.
+        // Сначала сбрасываем раскладку: новые позиции нужны и анимации,
+        // и перерисовке. Старые позиции для анимации берутся из lastRects.
         let changed = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         let changedPath = changed?.bundleURL?.standardizedFileURL.path
+
+        for dock in docks {
+            dock.bar.invalidateLayout()
+        }
 
         if let path = changedPath,
            note.name == NSWorkspace.didLaunchApplicationNotification
@@ -201,9 +206,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        for dock in docks {
-            dock.bar.needsDisplay = true
-        }
         // Окна другой программы могли уехать на другой экран — переносим зону.
         updateReservation()
     }

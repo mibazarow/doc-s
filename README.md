@@ -8,7 +8,7 @@
 прибита к правому краю. Нативный Swift + AppKit, ноль зависимостей,
 ноль Electron, ноль «подождите, приложение загружается».
 
-macOS 14+ · Swift 6 · 2 643 строки · сборка с нуля 9 секунд
+macOS 14+ · Swift 6 · 2 701 строка · сборка с нуля 9 секунд
 
 [![Release](https://img.shields.io/github/v/release/mibazarow/doc-s?color=black)](https://github.com/mibazarow/doc-s/releases)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
@@ -191,6 +191,13 @@ Slack, Preview — они так умеют) на обычный `activate` не
 и иконки кэшируются: панель спрашивает иконку на каждой перерисовке, а
 `NSWorkspace` возвращает новый объект на каждый вызов.
 
+**В простое почти не работает.** Раскладка считается один раз и живёт до
+изменения списка, настроек или состава запущенных — наведение мыши и
+перерисовка не пересчитывают её заново. Снимок запущенных приложений берётся
+одним запросом на проход, а не по одному на иконку. Единственная фоновая
+работа — сверка зоны под панелью раз в две секунды. В простое это ~0.2 %
+одного ядра и 22 МБ памяти.
+
 **Состав — из штатного дока.** Панель показывает ровно те приложения, что
 закреплены в системном доке macOS, плюс те, что вы добавили в панель руками
 (они лежат в `docs.manualPins`). Сканирования диска в списке больше нет: раньше
@@ -243,7 +250,7 @@ Slack, Preview — они так умеют) на обычный `activate` не
 запуск: правый клик → «Открыть» (или `xattr -d com.apple.quarantine Doc-S.app`).
 
 ```bash
-curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.9.5.zip
+curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.9.6.zip
 unzip Doc-S.zip -d /Applications
 xattr -dr com.apple.quarantine /Applications/Doc-S.app
 open /Applications/Doc-S.app
@@ -307,7 +314,7 @@ Sources/DocSApp/           AppKit-интерфейс
   Preferences.swift
 ```
 
-2 643 строки. `swift build -c release` с нуля — девять секунд, инкрементально —
+2 701 строка. `swift build -c release` с нуля — девять секунд, инкрементально —
 меньше секунды.
 
 ## Чего нет и не будет

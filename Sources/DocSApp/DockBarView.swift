@@ -72,8 +72,8 @@ final class DockBarView: NSView, NSDraggingSource {
     var onSyncWithSystemDock: (() -> Void)?
 
     // Настройки внешнего вида
-    var iconSize: CGFloat = 23 { didSet { needsDisplay = true } }
-    var spacing: CGFloat = 5 { didSet { needsDisplay = true } }
+    var iconSize: CGFloat = 23 { didSet { invalidateLayout() } }
+    var spacing: CGFloat = 5 { didSet { invalidateLayout() } }
     var showRunningDot = true
     /// Прозрачность подложки, 0…1. Иконки, подписи и точка под запущенными
     /// рисуются с полной непрозрачностью при любом значении: гасится только фон.
@@ -232,11 +232,55 @@ final class DockBarView: NSView, NSDraggingSource {
 
     // MARK: - Данные
 
+    /// Снимок запущенных приложений. Один обход `runningApplications` на всю
+    /// раскладку вместо отдельного запроса на каждый закреплённый элемент.
+    private struct RunningSnapshot {
+        let apps: [NSRunningApplication]
+        let paths: Set<String>
+        let bundleIDs: Set<String>
+
+        static func current() -> RunningSnapshot {
+            var apps: [NSRunningApplication] = []
+            var paths = Set<String>()
+            var bundleIDs = Set<String>()
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+                apps.append(app)
+                if let url = app.bundleURL { paths.insert(url.standardizedFileURL.path) }
+                if let id = app.bundleIdentifier { bundleIDs.insert(id) }
+            }
+            return RunningSnapshot(apps: apps, paths: paths, bundleIDs: bundleIDs)
+        }
+
+        func contains(_ item: DockItem) -> Bool {
+            if paths.contains(item.url.standardizedFileURL.path) { return true }
+            if let id = item.bundleIdentifier { return bundleIDs.contains(id) }
+            return false
+        }
+    }
+
+    /// Готовая раскладка: считается один раз и живёт до изменения списка,
+    /// настроек, ширины панели или состояния приложений. `placements()` и
+    /// `index(at:)` зовутся на каждом движении мыши — пересчитывать их нельзя.
+    private struct Layout {
+        let width: CGFloat
+        let placements: [Placed]
+        let rows: Int
+        let running: RunningSnapshot
+    }
+
+    private var layoutCache: Layout?
+
+    /// Сбросить кэш раскладки: список, настройки или запущенные изменились.
+    func invalidateLayout() {
+        layoutCache = nil
+        needsDisplay = true
+    }
+
     /// Закреплённые приложения, которые сейчас не запущены — левая часть.
     /// Finder исключение: он всегда запущен, но всегда остаётся слева и первым.
-    private var idlePinnedItems: [DockItem] {
+    private func idlePinnedItems(_ snapshot: RunningSnapshot) -> [DockItem] {
         var items = store.items.filter {
-            $0.kind == .app && (isFinder($0) || !AppLauncher.isRunning($0))
+            $0.kind == .app && (isFinder($0) || !snapshot.contains($0))
         }
         if let finderIndex = items.firstIndex(where: { isFinder($0) }), finderIndex > 0 {
             let finder = items.remove(at: finderIndex)
@@ -257,7 +301,7 @@ final class DockBarView: NSView, NSDraggingSource {
 
     /// Всё запущенное — правая часть, включая закреплённое.
     /// Закреплённое приложение при запуске уходит из левой части сюда.
-    private func runningItems() -> [DockItem] {
+    private func runningItems(_ snapshot: RunningSnapshot) -> [DockItem] {
         var pinnedByPath: [String: DockItem] = [:]
         var pinnedByID: [String: DockItem] = [:]
         for item in store.items where item.kind == .app {
@@ -268,8 +312,7 @@ final class DockBarView: NSView, NSDraggingSource {
         var result: [DockItem] = []
         var seen = Set<String>()
 
-        for app in NSWorkspace.shared.runningApplications {
-            guard app.activationPolicy == .regular else { continue }
+        for app in snapshot.apps {
             guard let url = app.bundleURL, url.pathExtension == "app" else { continue }
             // Finder остаётся в левой части.
             if app.bundleIdentifier == "com.apple.finder" { continue }
@@ -333,68 +376,78 @@ final class DockBarView: NSView, NSDraggingSource {
         return Int(ceil(Double(count) / Double(max(per, 1))))
     }
 
-    private func rows() -> Int {
-        let pinned = idlePinnedItems
-        let running = runningItems()
-        let per = perRow(for: leftWidth)
-        let left = rowCount(for: pinned.count, per: per)
-        let right = rowCount(for: running.count, per: per)
-        return max(max(left, right), 1)
-    }
+    /// Раскладка на текущий момент. Кэшируется по ширине панели.
+    private func currentLayout() -> Layout {
+        if let cached = layoutCache, abs(cached.width - bounds.width) < 0.5 {
+            return cached
+        }
 
-    /// Высота, которая нужна панели при текущих настройках.
-    var preferredHeight: CGFloat {
-        let n = CGFloat(rows())
-        return n * iconSize + (n - 1) * spacing + dotArea + 9
-    }
-
-    private func placements() -> [Placed] {
-        guard bounds.width > 0 else { return [] }
-
-        let pinned = idlePinnedItems
-        let running = runningItems()
+        let snapshot = RunningSnapshot.current()
+        let pinned = idlePinnedItems(snapshot)
+        let running = runningItems(snapshot)
         let trailing = trailingItems
         let per = perRow(for: leftWidth)
-        let totalRows = rows()
+        let totalRows = max(
+            max(rowCount(for: pinned.count, per: per), rowCount(for: running.count, per: per)),
+            1
+        )
 
         var result: [Placed] = []
-
-        for (i, item) in pinned.enumerated() {
-            let row = i / per
-            let col = i % per
-            let x = sidePadding + CGFloat(col) * step
-            let y = dotArea + 1.5 + CGFloat(totalRows - 1 - row) * step
-            result.append(Placed(
-                slot: Slot(item: item, pinned: true),
-                rect: NSRect(x: x, y: y, width: iconSize, height: iconSize)
-            ))
-        }
-
-        for (i, item) in running.enumerated() {
-            let row = i / per
-            let col = i % per
-            let x = runningRightLimit - iconSize - CGFloat(col) * step
-            let y = dotArea + 1.5 + CGFloat(totalRows - 1 - row) * step
-            result.append(Placed(
-                slot: Slot(item: item, pinned: false),
-                rect: NSRect(x: x, y: y, width: iconSize, height: iconSize)
-            ))
-        }
-
-        // Папки и корзина прижаты к правому краю, порядок — как в списке.
-        if !trailing.isEmpty {
-            let startX = bounds.maxX - sidePadding - trailingGroupWidth
-            let y = dotArea + 1.5
-            for (i, item) in trailing.enumerated() {
-                let x = startX + CGFloat(i) * step
+        if bounds.width > 0 {
+            for (i, item) in pinned.enumerated() {
+                let row = i / per
+                let col = i % per
+                let x = sidePadding + CGFloat(col) * step
+                let y = dotArea + 1.5 + CGFloat(totalRows - 1 - row) * step
                 result.append(Placed(
                     slot: Slot(item: item, pinned: true),
                     rect: NSRect(x: x, y: y, width: iconSize, height: iconSize)
                 ))
             }
+
+            for (i, item) in running.enumerated() {
+                let row = i / per
+                let col = i % per
+                let x = runningRightLimit - iconSize - CGFloat(col) * step
+                let y = dotArea + 1.5 + CGFloat(totalRows - 1 - row) * step
+                result.append(Placed(
+                    slot: Slot(item: item, pinned: false),
+                    rect: NSRect(x: x, y: y, width: iconSize, height: iconSize)
+                ))
+            }
+
+            // Папки и корзина прижаты к правому краю, порядок — как в списке.
+            if !trailing.isEmpty {
+                let startX = bounds.maxX - sidePadding - trailingGroupWidth
+                let y = dotArea + 1.5
+                for (i, item) in trailing.enumerated() {
+                    let x = startX + CGFloat(i) * step
+                    result.append(Placed(
+                        slot: Slot(item: item, pinned: true),
+                        rect: NSRect(x: x, y: y, width: iconSize, height: iconSize)
+                    ))
+                }
+            }
         }
 
-        return result
+        let layout = Layout(
+            width: bounds.width,
+            placements: result,
+            rows: totalRows,
+            running: snapshot
+        )
+        layoutCache = layout
+        return layout
+    }
+
+    /// Высота, которая нужна панели при текущих настройках.
+    var preferredHeight: CGFloat {
+        let n = CGFloat(currentLayout().rows)
+        return n * iconSize + (n - 1) * spacing + dotArea + 9
+    }
+
+    private func placements() -> [Placed] {
+        currentLayout().placements
     }
 
     /// Разделителя между запущенными и корзиной нет: корзина просто стоит
@@ -434,7 +487,8 @@ final class DockBarView: NSView, NSDraggingSource {
             NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
         }
 
-        let placed = placements()
+        let layout = currentLayout()
+        let placed = layout.placements
 
         var rects: [String: NSRect] = [:]
         for entry in placed {
@@ -450,7 +504,7 @@ final class DockBarView: NSView, NSDraggingSource {
         }
 
         for entry in placed where !flyingPaths.contains(entry.slot.item.id) {
-            drawItem(entry)
+            drawItem(entry, running: layout.running)
         }
 
         if let drop = dropIndex {
@@ -458,7 +512,7 @@ final class DockBarView: NSView, NSDraggingSource {
         }
     }
 
-    private func drawItem(_ entry: Placed) {
+    private func drawItem(_ entry: Placed, running: RunningSnapshot) {
         let base = entry.rect
         let item = entry.slot.item
         let image = item.icon
@@ -476,7 +530,7 @@ final class DockBarView: NSView, NSDraggingSource {
             // Само кольцо — слой, он крутится сам. Здесь только ставим его
             // на место: позиции иконок знает лишь этот метод.
             layoutLaunchRing(for: item, around: base)
-        } else if showRunningDot, item.kind == .app, AppLauncher.isRunning(item) {
+        } else if showRunningDot, item.kind == .app, running.contains(item) {
             let d: CGFloat = 2.5
             let dot = NSRect(x: base.midX - d / 2, y: 1, width: d, height: d)
             NSColor.white.withAlphaComponent(0.85).setFill()
@@ -911,7 +965,7 @@ final class DockBarView: NSView, NSDraggingSource {
             fail.addButton(withTitle: "Ок")
             fail.runModal()
         }
-        needsDisplay = true
+        invalidateLayout()
         onMetricsChanged?()
     }
 
@@ -925,7 +979,7 @@ final class DockBarView: NSView, NSDraggingSource {
         let placed = placements()
         guard sender.tag < placed.count else { return }
         store.remove(id: placed[sender.tag].slot.item.id)
-        needsDisplay = true
+        invalidateLayout()
         onMetricsChanged?()
     }
 
@@ -933,7 +987,7 @@ final class DockBarView: NSView, NSDraggingSource {
         let placed = placements()
         guard sender.tag < placed.count else { return }
         store.add(placed[sender.tag].slot.item)
-        needsDisplay = true
+        invalidateLayout()
         onMetricsChanged?()
     }
 
@@ -974,7 +1028,7 @@ final class DockBarView: NSView, NSDraggingSource {
             for url in panel.urls {
                 store.add(DockItem(path: url.standardizedFileURL.path))
             }
-            needsDisplay = true
+            invalidateLayout()
             onMetricsChanged?()
         }
     }
@@ -1077,6 +1131,7 @@ final class DockBarView: NSView, NSDraggingSource {
             let target = insertionIndex(for: point)
             let to = min(target, store.items.count - 1)
             store.move(from: from, to: to)
+            invalidateLayout()
             return true
         }
 
@@ -1104,6 +1159,7 @@ final class DockBarView: NSView, NSDraggingSource {
         for url in urls where url.pathExtension == "app" {
             store.add(DockItem(path: url.standardizedFileURL.path, kind: .app))
         }
+        invalidateLayout()
         onMetricsChanged?()
         return true
     }
