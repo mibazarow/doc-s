@@ -1,5 +1,6 @@
 import AppKit
 import DocSCore
+import ApplicationServices
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -19,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var localMouseMonitor: Any?
     private var fullscreenDisplays = Set<CGDirectDisplayID>()
     private var trackingMenus = 0
+    private var correctingWindows = false
 
     private let store = DockStore.shared
     private let prefs = Preferences.shared
@@ -31,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeWorkspace()
         observeScreens()
         startReserving()
+        let accessibilityOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(accessibilityOptions)
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp]
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
             self?.mouseChanged(event)
@@ -93,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dock.window.setFullscreenHidden(true, animated: false)
         }
         updateFullscreenVisibility()
+        correctWindowInsets()
         guard let screen = ScreenReserver.activeScreen() else { return }
         reserve(on: screen)
     }
@@ -109,11 +114,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func mouseChanged(_ event: NSEvent) {
+        if event.type == .leftMouseUp {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.correctWindowInsets()
+            }
+        }
         if event.type == .leftMouseDown,
            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
             reserve(on: screen)
         }
         if !fullscreenDisplays.isEmpty { updateFullscreenVisibility() }
+    }
+
+    private func correctWindowInsets() {
+        guard !correctingWindows, AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,
+              let desktopTop = NSScreen.screens.first?.frame.maxY else { return }
+        let areas: [(workArea: CGRect, bottom: CGFloat)] = NSScreen.screens.compactMap { screen in
+            guard let id = ScreenReserver.displayID(of: screen), !reserver.isFullscreen(screen),
+                  let dock = docks.first(where: { $0.displayID == id }) else { return nil }
+            let visible = screen.visibleFrame
+            let frame = screen.frame
+            // AppKit is bottom-up; Accessibility and CGWindow bounds are top-down.
+            let area = CGRect(x: visible.minX, y: desktopTop - visible.maxY,
+                              width: visible.width, height: visible.maxY - frame.minY)
+            return (area, min(desktopTop - visible.minY, desktopTop - frame.minY - dock.bar.preferredHeight))
+        }
+        correctingWindows = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            WindowInset.correct(areas: areas)
+            DispatchQueue.main.async { self?.correctingWindows = false }
+        }
     }
 
     private func updateFullscreenVisibility() {
