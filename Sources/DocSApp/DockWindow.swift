@@ -8,6 +8,32 @@ import AppKit
 /// так не может: первый клик по неактивному окну система отдаёт на активацию
 /// и до содержимого он не доходит — из-за этого клик по иконке пропадал.
 final class DockWindow: NSPanel {
+    private(set) var fullscreenHidden = false
+    private var visibilityGeneration = 0
+
+    func setFullscreenHidden(_ hidden: Bool, animated: Bool) {
+        guard hidden != fullscreenHidden, let contentView else { return }
+        fullscreenHidden = hidden
+        visibilityGeneration += 1
+        let generation = visibilityGeneration
+        ignoresMouseEvents = hidden
+        if hidden { (contentView as? DockBarView)?.cancelHover() }
+        if !hidden { orderFrontRegardless() }
+        // Move only the content: sliding the window leaks onto a display below it.
+        let origin = NSPoint(x: 0, y: hidden ? -frame.height : 0)
+        if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            contentView.setFrameOrigin(origin)
+            if hidden { orderOut(nil) }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.15
+            contentView.animator().setFrameOrigin(origin)
+        } completionHandler: { [weak self] in
+            guard let self, self.visibilityGeneration == generation else { return }
+            if hidden { self.orderOut(nil) }
+        }
+    }
 
     init() {
         super.init(

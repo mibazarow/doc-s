@@ -34,7 +34,7 @@ final class DockBarView: NSView, NSDraggingSource {
     /// Элементы, которые сейчас летят: их не рисуем, пока летит снимок.
     private var flyingPaths: Set<String> = []
 
-    /// Подсказка с названием появляется через секунду после наведения.
+    /// Подсказка с названием появляется через полсекунды после наведения.
     private var tooltipTimer: Timer?
     private var tooltipWindow: DockTooltipWindow?
 
@@ -82,7 +82,7 @@ final class DockBarView: NSView, NSDraggingSource {
     private let sidePadding: CGFloat = 7
     private let dotArea: CGFloat = 3.5
     /// Задержка перед показом названия при наведении.
-    private let tooltipDelay: TimeInterval = 1.0
+    private let tooltipDelay: TimeInterval = 0.5
     /// Отступ между запущенными приложениями и корзиной у правого края.
     /// Разделительной полосы нет: корзина просто стоит последней.
     private let trashGap: CGFloat = 9
@@ -614,13 +614,17 @@ final class DockBarView: NSView, NSDraggingSource {
     }
 
     override func mouseExited(with event: NSEvent) {
+        cancelHover()
+    }
+
+    func cancelHover() {
         hoverIndex = nil
         tooltipTimer?.invalidate()
         tooltipTimer = nil
         hideTooltip()
     }
 
-    /// Название показывается через секунду после наведения, а не сразу.
+    /// Название показывается через полсекунды после наведения, а не сразу.
     private func scheduleTooltip() {
         tooltipTimer?.invalidate()
         guard hoverIndex != nil else { return }
@@ -1132,6 +1136,7 @@ final class DockBarView: NSView, NSDraggingSource {
             let to = min(target, store.items.count - 1)
             store.move(from: from, to: to)
             invalidateLayout()
+            onMetricsChanged?()
             return true
         }
 

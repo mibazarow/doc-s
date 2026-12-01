@@ -15,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsController: SettingsWindowController?
     private let reserver = ScreenReserver()
     private var reserveTimer: Timer?
+    private var mouseMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var fullscreenDisplays = Set<CGDirectDisplayID>()
+    private var trackingMenus = 0
 
     private let store = DockStore.shared
     private let prefs = Preferences.shared
@@ -27,6 +31,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeWorkspace()
         observeScreens()
         startReserving()
+        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .leftMouseUp]
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
+            self?.mouseChanged(event)
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            self?.mouseChanged(event)
+            return event
+        }
 
         // Ошибка открытия: кольцо запуска снимаем сразу, ждать таймаута незачем.
         AppLauncher.onLaunchFailure = { [weak self] path in
@@ -47,19 +59,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         reserveTimer?.invalidate()
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
         reserver.release()
         DockSuppressor.release()
     }
 
     // MARK: - Резервация места под панель
 
-    /// Держит зону под панелью на экране, где сейчас работают, чтобы окна
-    /// приложений не заезжали под док. Система позволяет зарезервировать
-    /// место только на одном экране, поэтому зона следует за курсором.
+    /// SkyLight stores a single Dock rectangle; clicks request an early transfer.
+    /// shortcut: asynchronous monitors cannot guarantee every app's zoom timing.
     private func startReserving() {
-        guard reserver.isAvailable else {
+        if !reserver.isAvailable {
             NSLog("Doc-S: SLSSetDockRectWithOrientation недоступен, окна смогут заезжать под панель")
-            return
         }
         // Прошлый запуск мог оставить зону после аварийного завершения.
         reserver.clearAll()
@@ -67,16 +79,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateReservation() }
         }
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         reserveTimer = timer
     }
 
     private func updateReservation() {
+        let screens = NSScreen.screens
+        let previous = fullscreenDisplays
+        fullscreenDisplays = Set(screens.filter { reserver.isFullscreen($0) }.compactMap(ScreenReserver.displayID))
+        let enteredFullscreen = fullscreenDisplays.subtracting(previous)
+        for dock in docks where dock.displayID.map({ enteredFullscreen.contains($0) }) == true {
+            dock.window.setFullscreenHidden(true, animated: false)
+        }
+        updateFullscreenVisibility()
         guard let screen = ScreenReserver.activeScreen() else { return }
+        reserve(on: screen)
+    }
+
+    private func reserve(on screen: NSScreen) {
         guard let id = ScreenReserver.displayID(of: screen),
               let dock = docks.first(where: { $0.displayID == id }) ?? docks.first
         else { return }
+        if fullscreenDisplays.contains(id) {
+            reserver.release()
+            return
+        }
         reserver.reserve(on: screen, height: dock.bar.preferredHeight)
+    }
+
+    private func mouseChanged(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
+            reserve(on: screen)
+        }
+        if !fullscreenDisplays.isEmpty { updateFullscreenVisibility() }
+    }
+
+    private func updateFullscreenVisibility() {
+        let mouse = NSEvent.mouseLocation
+        for dock in docks {
+            let fullscreen = dock.displayID.map { fullscreenDisplays.contains($0) } ?? false
+            let frame = dock.window.frame
+            let atEdge = mouse.x >= frame.minX && mouse.x < frame.maxX
+                && mouse.y >= frame.minY && mouse.y <= frame.minY + 1
+            let keepVisible = !dock.window.fullscreenHidden
+                && (frame.contains(mouse) || NSEvent.pressedMouseButtons != 0 || trackingMenus > 0)
+            dock.window.setFullscreenHidden(fullscreen && !atEdge && !keepVisible, animated: true)
+        }
+    }
+
+    @objc private func spaceChanged() {
+        updateReservation()
     }
 
     // MARK: - Сборка
@@ -84,9 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Панель на каждом подключённом экране.
     private func buildDocks() {
         for dock in docks {
+            dock.bar.cancelHover()
             dock.window.orderOut(nil)
         }
         docks.removeAll()
+        fullscreenDisplays.removeAll()
 
         for screen in NSScreen.screens {
             let window = DockWindow()
@@ -152,14 +208,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSRect(x: f.minX, y: f.minY, width: f.width, height: height),
                 display: true
             )
-            dock.window.orderFrontRegardless()
+            if dock.window.fullscreenHidden {
+                dock.bar.setFrameOrigin(NSPoint(x: 0, y: -height))
+            } else {
+                dock.window.orderFrontRegardless()
+            }
         }
+        updateReservation()
     }
 
     // MARK: - Наблюдатели
 
     private func observeWorkspace() {
         let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(spaceChanged),
+                           name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         for name in [
             NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
@@ -177,12 +240,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func observeScreens() {
+        NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingChanged(_:)),
+                                               name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingChanged(_:)),
+                                               name: NSMenu.didEndTrackingNotification, object: nil)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+    }
+
+    @objc private func menuTrackingChanged(_ note: Notification) {
+        trackingMenus = max(0, trackingMenus + (note.name == NSMenu.didBeginTrackingNotification ? 1 : -1))
+        updateFullscreenVisibility()
     }
 
     @objc private func appStateChanged(_ note: Notification) {

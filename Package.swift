@@ -18,5 +18,10 @@ let package = Package(
             dependencies: ["DocSCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "DocSAppTests",
+            dependencies: ["DocSApp"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

@@ -7,15 +7,19 @@ import CoreGraphics
 ///
 /// Система держит одну зарезервированную область на всю машину — ровно как
 /// у системного дока, который тоже живёт на одном экране. Поэтому зона стоит
-/// на главном экране (`NSScreen.main` — тот, где активное окно).
+/// на экране активного приложения или последнего клика.
 final class ScreenReserver {
 
     /// Четыре double в C-раскладке: x, y, ширина, высота.
     private typealias SetDockRectFn = @convention(c) (Int32, UInt32, Int32, CGRect) -> Void
     private typealias MainConnectionFn = @convention(c) () -> Int32
+    private typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
+    private typealias SpaceTypeFn = @convention(c) (Int32, UInt64) -> Int32
 
     private let setRect: SetDockRectFn?
     private let mainConnection: MainConnectionFn?
+    private let currentSpace: CurrentSpaceFn?
+    private let spaceType: SpaceTypeFn?
 
     /// Экран, на котором сейчас зарезервировано место, высота зоны
     /// и высота visibleFrame сразу после установки — по ней ловим сброс.
@@ -26,15 +30,30 @@ final class ScreenReserver {
         guard let handle = dlopen(path, RTLD_LAZY) else {
             setRect = nil
             mainConnection = nil
+            currentSpace = nil
+            spaceType = nil
             return
         }
         setRect = dlsym(handle, "SLSSetDockRectWithOrientation")
             .map { unsafeBitCast($0, to: SetDockRectFn.self) }
         mainConnection = dlsym(handle, "CGSMainConnectionID")
             .map { unsafeBitCast($0, to: MainConnectionFn.self) }
+        currentSpace = dlsym(handle, "SLSManagedDisplayGetCurrentSpace")
+            .map { unsafeBitCast($0, to: CurrentSpaceFn.self) }
+        spaceType = dlsym(handle, "SLSSpaceGetType")
+            .map { unsafeBitCast($0, to: SpaceTypeFn.self) }
     }
 
     var isAvailable: Bool { setRect != nil && mainConnection != nil }
+
+    func isFullscreen(_ screen: NSScreen) -> Bool {
+        guard let mainConnection, let currentSpace, let spaceType,
+              let id = Self.displayID(of: screen),
+              let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+              let identifier = CFUUIDCreateString(nil, uuid) else { return false }
+        let connection = mainConnection()
+        return spaceType(connection, currentSpace(connection, identifier)) == 4
+    }
 
     /// Держать зону высотой `height` на экране `screen`. Повторные вызовы
     /// с теми же параметрами ничего не делают.
@@ -135,11 +154,7 @@ final class ScreenReserver {
     }
 
     private static func cgBounds(of id: CGDirectDisplayID) -> CGRect? {
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
-        guard ids.contains(id) else { return nil }
+        guard CGDisplayIsActive(id) != 0 else { return nil }
         return CGDisplayBounds(id)
     }
 }
