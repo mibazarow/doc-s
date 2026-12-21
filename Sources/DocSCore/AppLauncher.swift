@@ -153,14 +153,10 @@ public enum AppLauncher {
         NSWorkspace.shared.activateFileViewerSelecting([item.url])
     }
 
-    /// Очистить корзину, вернув количество удалённых объектов.
-    public static func emptyTrash(_ item: DockItem) {
-        guard item.kind == .trash else { return }
-        let fm = FileManager.default
-        let contents = (try? fm.contentsOfDirectory(atPath: item.path)) ?? []
-        for name in contents where name != ".DS_Store" {
-            try? fm.removeItem(at: item.url.appendingPathComponent(name))
-        }
-        DockItem.invalidateTrashCache()
+    /// Очистить корзину, вернув количество удалённых видимых объектов.
+    @discardableResult
+    public static func emptyTrash(_ item: DockItem) throws -> Int {
+        guard item.kind == .trash else { return 0 }
+        return try TrashService(folder: item.url).empty()
     }
 }

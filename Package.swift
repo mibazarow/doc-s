@@ -21,6 +21,7 @@ let package = Package(
         .testTarget(
             name: "DocSAppTests",
             dependencies: ["DocSApp"],
+            exclude: ["Fixtures"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

@@ -1261,35 +1261,171 @@ final class DockBarView: NSView, NSDraggingSource {
         return menu
     }
 
+    private func symbolImage(_ name: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
+    }
+
+    private func makeTrashHeaderView(item: DockItem, subtitle: String) -> NSView {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 246, height: 50))
+
+        let imageView = NSImageView(frame: NSRect(x: 12, y: 9, width: 32, height: 32))
+        let icon = (item.icon.copy() as? NSImage) ?? item.icon
+        icon.size = NSSize(width: 32, height: 32)
+        imageView.image = icon
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        view.addSubview(imageView)
+
+        let title = NSTextField(labelWithString: "Корзина")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.frame = NSRect(x: 54, y: 25, width: 180, height: 17)
+        view.addSubview(title)
+
+        let detail = NSTextField(labelWithString: subtitle)
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+        detail.frame = NSRect(x: 54, y: 7, width: 180, height: 15)
+        view.addSubview(detail)
+        return view
+    }
+
+    private static func objectsWord(_ count: Int) -> String {
+        let mod10 = count % 10
+        let mod100 = count % 100
+        if mod10 == 1 && mod100 != 11 { return "объект" }
+        if mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) { return "объекта" }
+        return "объектов"
+    }
+
+    private static func abbreviatedPath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
+    }
+
+    /// Красивое меню корзины: шапка с иконкой и счётчиком, открытие,
+    /// восстановление объектов из корзины и очистка.
     private func buildTrashMenu(for item: DockItem) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let count = item.trashCount
+        var entries: [TrashEntry] = []
+        var accessDenied = false
+        var loadError: String?
+        do {
+            entries = try TrashService.shared.entries()
+        } catch let error as TrashServiceError {
+            if case .accessDenied = error {
+                accessDenied = true
+            } else {
+                loadError = error.localizedDescription
+            }
+        } catch {
+            loadError = error.localizedDescription
+        }
+
+        let subtitle: String
+        if accessDenied {
+            subtitle = "Нужен «Полный доступ к диску»"
+        } else if let loadError {
+            subtitle = loadError
+        } else if entries.isEmpty {
+            subtitle = "Пусто"
+        } else {
+            subtitle = "\(entries.count) \(Self.objectsWord(entries.count))"
+        }
+
+        let header = NSMenuItem()
+        header.view = makeTrashHeaderView(item: item, subtitle: subtitle)
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
         let open = NSMenuItem(title: "Открыть корзину", action: #selector(menuOpenPath(_:)), keyEquivalent: "")
         open.target = self
         open.representedObject = item.path
+        open.image = symbolImage("folder")
         menu.addItem(open)
 
-        let empty = NSMenuItem(title: "Очистить корзину", action: #selector(menuEmptyTrash), keyEquivalent: "")
-        empty.target = self
-        empty.isEnabled = count > 0
-        menu.addItem(empty)
+        if accessDenied {
+            let grant = NSMenuItem(
+                title: "Разрешить доступ к корзине…",
+                action: #selector(menuOpenFullDiskAccess),
+                keyEquivalent: ""
+            )
+            grant.target = self
+            grant.image = symbolImage("gearshape")
+            menu.addItem(grant)
+        } else {
+            let restore = NSMenuItem(title: "Восстановить из корзины", action: nil, keyEquivalent: "")
+            restore.image = symbolImage("arrow.uturn.backward.circle")
+            let submenu = NSMenu(title: "Восстановить из корзины")
+            submenu.autoenablesItems = false
 
-        if count > 0 {
-            menu.addItem(.separator())
-            for entry in folderEntries(of: item, limit: 20) {
-                let row = NSMenuItem(
-                    title: entry.name,
-                    action: #selector(menuOpenPath(_:)),
-                    keyEquivalent: ""
-                )
-                row.target = self
-                row.representedObject = entry.path
-                row.image = AppCatalog.icon(for: entry.path)
-                menu.addItem(row)
+            if entries.isEmpty {
+                let none = NSMenuItem(title: "Корзина пуста", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                submenu.addItem(none)
+            } else {
+                if entries.count > 1 {
+                    let all = NSMenuItem(
+                        title: "Восстановить всё",
+                        action: #selector(menuRestoreAllTrash),
+                        keyEquivalent: ""
+                    )
+                    all.target = self
+                    all.image = symbolImage("arrow.uturn.backward")
+                    submenu.addItem(all)
+                    submenu.addItem(.separator())
+                }
+                for entry in entries.prefix(30) {
+                    let row = NSMenuItem(
+                        title: entry.name,
+                        action: #selector(menuRestoreTrashItem(_:)),
+                        keyEquivalent: ""
+                    )
+                    row.target = self
+                    row.representedObject = entry.name
+                    row.image = AppCatalog.icon(for: entry.path)
+                    if let origin = entry.originalPath {
+                        let folder = URL(fileURLWithPath: origin).deletingLastPathComponent().path
+                        row.toolTip = "Вернуть в \(Self.abbreviatedPath(folder))"
+                    } else {
+                        row.toolTip = "Исходное место неизвестно — можно выбрать папку"
+                    }
+                    submenu.addItem(row)
+                }
+                if entries.count > 30 {
+                    let more = NSMenuItem(
+                        title: "…и ещё \(entries.count - 30)",
+                        action: nil,
+                        keyEquivalent: ""
+                    )
+                    more.isEnabled = false
+                    submenu.addItem(more)
+                }
             }
+            restore.submenu = submenu
+            restore.isEnabled = !entries.isEmpty
+            menu.addItem(restore)
         }
+
+        menu.addItem(.separator())
+
+        let empty = NSMenuItem(title: "Очистить корзину…", action: #selector(menuEmptyTrash), keyEquivalent: "")
+        empty.target = self
+        empty.image = symbolImage("trash.slash")
+        empty.isEnabled = !accessDenied && !entries.isEmpty
+        empty.attributedTitle = NSAttributedString(
+            string: "Очистить корзину…",
+            attributes: [
+                .font: NSFont.menuFont(ofSize: 0),
+                .foregroundColor: NSColor.systemRed,
+            ]
+        )
+        menu.addItem(empty)
         return menu
     }
 
@@ -1494,20 +1630,168 @@ final class DockBarView: NSView, NSDraggingSource {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    @objc private func menuOpenFullDiskAccess() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func menuRestoreTrashItem(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        restoreTrashEntry(name: name)
+    }
+
+    private func restoreTrashEntry(name: String) {
+        do {
+            _ = try TrashService.shared.restore(name: name)
+            syncLayers()
+        } catch let error as TrashServiceError {
+            switch error {
+            case .originUnknown, .originalFolderMissing, .destinationExists:
+                promptRestoreDestination(name: name, reason: error)
+            case .notFound:
+                syncLayers()
+                presentTrashError(error)
+            default:
+                presentTrashError(error)
+            }
+        } catch {
+            presentTrashError(.operationFailed(error.localizedDescription))
+        }
+    }
+
+    /// Исходное место неизвестно (Finder мог ещё не записать Put Back) или
+    /// занято/папки больше нет — предлагаем выбрать папку для восстановления.
+    private func promptRestoreDestination(name: String, reason: TrashServiceError) {
+        let alert = NSAlert()
+        alert.messageText = "Не удалось восстановить «\(name)» на исходное место"
+        alert.informativeText = reason.errorDescription ?? "Выберите папку для восстановления."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Выбрать папку…")
+        alert.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Восстановить сюда"
+        panel.message = "Куда восстановить «\(name)»?"
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+
+        do {
+            _ = try TrashService.shared.restore(name: name, toDirectory: directory)
+            syncLayers()
+        } catch let error as TrashServiceError {
+            presentTrashError(error)
+        } catch {
+            presentTrashError(.operationFailed(error.localizedDescription))
+        }
+    }
+
+    @objc private func menuRestoreAllTrash() {
+        let entries: [TrashEntry]
+        do {
+            entries = try TrashService.shared.entries()
+        } catch let error as TrashServiceError {
+            presentTrashError(error)
+            return
+        } catch {
+            presentTrashError(.operationFailed(error.localizedDescription))
+            return
+        }
+
+        var restored = 0
+        var unknown: [String] = []
+        var failed: [String] = []
+        for entry in entries {
+            guard entry.originalPath != nil else {
+                unknown.append(entry.name)
+                continue
+            }
+            do {
+                _ = try TrashService.shared.restore(name: entry.name)
+                restored += 1
+            } catch {
+                failed.append(entry.name)
+            }
+        }
+        syncLayers()
+
+        if !unknown.isEmpty || !failed.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Восстановлено объектов: \(restored)"
+            var lines: [String] = []
+            if !unknown.isEmpty {
+                lines.append("Исходное место неизвестно: " + unknown.joined(separator: ", "))
+            }
+            if !failed.isEmpty {
+                lines.append("Не удалось восстановить: " + failed.joined(separator: ", "))
+            }
+            alert.informativeText = lines.joined(separator: "\n")
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "Ок")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    private func presentTrashError(_ error: TrashServiceError) {
+        let alert = NSAlert()
+        alert.messageText = "Корзина"
+        alert.informativeText = error.errorDescription ?? "Не удалось выполнить операцию."
+        alert.alertStyle = .warning
+        if case .accessDenied = error {
+            alert.addButton(withTitle: "Открыть настройки")
+            alert.addButton(withTitle: "Отмена")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                menuOpenFullDiskAccess()
+            }
+        } else {
+            alert.addButton(withTitle: "Ок")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
     @objc private func menuEmptyTrash() {
-        let trash = DockItem.trash()
-        guard trash.trashCount > 0 else { return }
+        let entries: [TrashEntry]
+        do {
+            entries = try TrashService.shared.entries()
+        } catch let error as TrashServiceError {
+            presentTrashError(error)
+            return
+        } catch {
+            presentTrashError(.operationFailed(error.localizedDescription))
+            return
+        }
+        guard !entries.isEmpty else {
+            syncLayers()
+            return
+        }
 
         let alert = NSAlert()
         alert.messageText = "Очистить корзину?"
-        alert.informativeText = "Объекты (\(trash.trashCount)) будут удалены безвозвратно."
+        alert.informativeText = "Объекты (\(entries.count)) будут удалены безвозвратно."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Очистить")
         alert.addButton(withTitle: "Отмена")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        AppLauncher.emptyTrash(trash)
+        do {
+            let trash = DockItem.trash()
+            _ = try AppLauncher.emptyTrash(trash)
+        } catch let error as TrashServiceError {
+            presentTrashError(error)
+        } catch {
+            presentTrashError(.operationFailed(error.localizedDescription))
+        }
         syncLayers()
     }
 
