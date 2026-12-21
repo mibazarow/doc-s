@@ -1,6 +1,7 @@
 import AppKit
 import DocSCore
 import ApplicationServices
+import QuartzCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -21,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fullscreenDisplays = Set<CGDirectDisplayID>()
     private var trackingMenus = 0
     private var correctingWindows = false
+    private var reservationScheduled = false
+    private var lastFullscreenTick: CFTimeInterval = 0
 
     private let store = DockStore.shared
     private let prefs = Preferences.shared
@@ -88,6 +91,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reserveTimer = timer
     }
 
+    /// Несколько событий подряд (didLaunch часто приходит вместе с didActivate)
+    /// схлопываются в один проход резервации и AX-коррекции на следующем тике
+    /// runloop, а не гоняют тяжёлые запросы по два-три раза.
+    private func scheduleReservationUpdate() {
+        guard !reservationScheduled else { return }
+        reservationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reservationScheduled = false
+            self.updateReservation()
+        }
+    }
+
     private func updateReservation() {
         let screens = NSScreen.screens
         let previous = fullscreenDisplays
@@ -123,7 +139,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
             reserve(on: screen)
         }
-        if !fullscreenDisplays.isEmpty { updateFullscreenVisibility() }
+        if !fullscreenDisplays.isEmpty {
+            let now = CACurrentMediaTime()
+            if event.type != .mouseMoved || now - lastFullscreenTick >= 1.0 / 30.0 {
+                lastFullscreenTick = now
+                updateFullscreenVisibility()
+            }
+        }
     }
 
     private func correctWindowInsets() {
@@ -160,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func spaceChanged() {
-        updateReservation()
+        scheduleReservationUpdate()
     }
 
     // MARK: - Сборка
@@ -217,9 +239,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dock.bar.spacing = prefs.spacing
             dock.bar.showRunningDot = prefs.runningDot
             dock.bar.panelOpacity = prefs.panelOpacity
-            dock.bar.needsDisplay = true
         }
+        layoutDocks()
+        updateReservation()
+    }
 
+    /// Пересчитать геометрию окон под текущую раскладку. Высота панели зависит
+    /// от числа рядов, а оно меняется и при запуске/закрытии приложений.
+    private func layoutDocks() {
+        guard !docks.isEmpty else { return }
         let screens = NSScreen.screens
         for dock in docks {
             guard let screen = screens.first(where: {
@@ -234,17 +262,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dock.bar.needsLayout = true
             dock.bar.layoutSubtreeIfNeeded()
             let height = dock.bar.preferredHeight
-            dock.window.setFrame(
-                NSRect(x: f.minX, y: f.minY, width: f.width, height: height),
-                display: true
-            )
+            if abs(dock.window.frame.height - height) > 0.5 || dock.window.frame.width != f.width {
+                dock.window.setFrame(
+                    NSRect(x: f.minX, y: f.minY, width: f.width, height: height),
+                    display: true
+                )
+            }
             if dock.window.fullscreenHidden {
                 dock.bar.setFrameOrigin(NSPoint(x: 0, y: -height))
             } else {
                 dock.window.orderFrontRegardless()
             }
         }
-        updateReservation()
     }
 
     // MARK: - Наблюдатели
@@ -288,28 +317,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func appStateChanged(_ note: Notification) {
-        // Сначала сбрасываем раскладку: новые позиции нужны и анимации,
-        // и перерисовке. Старые позиции для анимации берутся из lastRects.
-        let changed = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        let changedPath = changed?.bundleURL?.standardizedFileURL.path
+        let isLaunchOrTerminate =
+            note.name == NSWorkspace.didLaunchApplicationNotification
+            || note.name == NSWorkspace.didTerminateApplicationNotification
 
-        for dock in docks {
-            dock.bar.invalidateLayout()
-        }
+        // Состав запущенных меняют только launch/terminate. didActivate, hide
+        // и unhide раскладку не меняют — не гоняем снимок процессов зря.
+        if isLaunchOrTerminate {
+            let changed = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let changedPath = changed?.bundleURL?.standardizedFileURL.path
 
-        if let path = changedPath,
-           note.name == NSWorkspace.didLaunchApplicationNotification
-            || note.name == NSWorkspace.didTerminateApplicationNotification {
             for dock in docks {
-                dock.bar.animateMove(forAppPath: path)
-                if note.name == NSWorkspace.didLaunchApplicationNotification {
+                dock.bar.invalidateLayout()
+            }
+
+            // Запуск мог добавить ряд (или закрытие убрать) — окно панели
+            // должно сменить высоту вместе с раскладкой.
+            let needsResize = docks.contains { dock in
+                abs(dock.window.frame.height - dock.bar.preferredHeight) > 0.5
+            }
+            if needsResize {
+                layoutDocks()
+            }
+
+            if let path = changedPath,
+               note.name == NSWorkspace.didLaunchApplicationNotification {
+                for dock in docks {
                     dock.bar.endLaunching(forAppPath: path)
+                }
+            }
+
+            // Снимок запущенных в момент нотификации мог ещё не содержать
+            // новое приложение (или ещё содержать закрытое). После ближайшего
+            // пересчёта слоёв проверяем высоту ещё раз.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let needsResize = self.docks.contains { dock in
+                    abs(dock.window.frame.height - dock.bar.preferredHeight) > 0.5
+                }
+                if needsResize {
+                    self.layoutDocks()
+                    self.scheduleReservationUpdate()
                 }
             }
         }
 
         // Окна другой программы могли уехать на другой экран — переносим зону.
-        updateReservation()
+        scheduleReservationUpdate()
     }
 
     @objc private func screensChanged() {
@@ -338,7 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // в штатном доке macOS. Перечитываем dock.json (там мог появиться
         // порядок, изменённый перетаскиванием) и перерисовываем панели.
         store.load()
-        for dock in docks { dock.bar.needsDisplay = true }
+        for dock in docks { dock.bar.invalidateLayout() }
         applyPreferences()
     }
 
@@ -347,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// единственный источник правды теперь системный док.
     @objc private func syncWithSystemDock() {
         store.syncWithSystemDock()
-        for dock in docks { dock.bar.needsDisplay = true }
+        for dock in docks { dock.bar.invalidateLayout() }
         applyPreferences()
     }
 }

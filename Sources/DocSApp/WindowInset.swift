@@ -13,8 +13,22 @@ enum WindowInset {
         return CGSize(width: window.width, height: bottom - window.minY)
     }
 
+    private static let appCacheLock = NSLock()
+    private static var appCache: [pid_t: AXUIElement] = [:]
+
+    private static func applicationElement(for pid: pid_t) -> AXUIElement {
+        appCacheLock.lock()
+        defer { appCacheLock.unlock() }
+        if let cached = appCache[pid] { return cached }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        appCache[pid] = app
+        return app
+    }
+
     static func correct(areas: [(workArea: CGRect, bottom: CGFloat)]) {
-        guard AXIsProcessTrusted(), CGEventSource.buttonState(.combinedSessionState, button: .left) == false,
+        guard !areas.isEmpty,
+              AXIsProcessTrusted(), CGEventSource.buttonState(.combinedSessionState, button: .left) == false,
               let visible = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return }
         var frames: [pid_t: [CGRect]] = [:]
@@ -26,9 +40,24 @@ enum WindowInset {
                   let rect = CGRect(dictionaryRepresentation: raw as CFDictionary) else { continue }
             frames[pid, default: []].append(rect)
         }
+        // Чистим кэш AX-элементов от процессов, которых больше нет среди
+        // видимых окон: pid может переиспользоваться системой.
+        appCacheLock.lock()
+        appCache = appCache.filter { frames[$0.key] != nil }
+        appCacheLock.unlock()
+
         for (pid, visibleFrames) in frames {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.1)
+            // Дешёвый префильтр по окнам CoreGraphics: Accessibility дёргаем
+            // только для тех процессов, у которых есть окно, реально похожее
+            // на развёрнутое под панель. Остальные пропускаем без AX-запросов.
+            let couldNeedCorrection = areas.contains { area in
+                visibleFrames.contains { frame in
+                    correctedSize(window: frame, workArea: area.workArea, bottom: area.bottom) != nil
+                }
+            }
+            guard couldNeedCorrection else { continue }
+
+            let app = applicationElement(for: pid)
             guard let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] else { continue }
             for window in windows {
                 guard value(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,

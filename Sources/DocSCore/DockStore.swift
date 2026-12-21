@@ -75,11 +75,40 @@ public struct DockItem: Codable, Hashable, Identifiable {
         FileManager.default.fileExists(atPath: path)
     }
 
-    /// Сколько объектов лежит в корзине (для значка).
+    /// Кэш содержимого корзины. Раньше количество считалось чтением каталога
+    /// на каждой перерисовке панели; теперь результат переиспользуется, пока
+    /// не изменился mtime самой папки `.Trash`.
+    private static let trashCacheLock = NSLock()
+    private static var trashCache: (path: String, mtime: Date?, count: Int)?
+
+    /// Сбросить кэш корзины (например, после её очистки).
+    public static func invalidateTrashCache() {
+        trashCacheLock.lock()
+        trashCache = nil
+        trashCacheLock.unlock()
+    }
+
+    /// Сколько объектов лежит в корзине (для значка и бейджа).
     public var trashCount: Int {
         guard kind == .trash else { return 0 }
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
-        return contents.filter { $0 != ".DS_Store" }.count
+        let fm = FileManager.default
+        let attributes = try? fm.attributesOfItem(atPath: path)
+        let mtime = attributes?[.modificationDate] as? Date
+
+        Self.trashCacheLock.lock()
+        if let cached = Self.trashCache, cached.path == path, cached.mtime == mtime {
+            Self.trashCacheLock.unlock()
+            return cached.count
+        }
+        Self.trashCacheLock.unlock()
+
+        let contents = (try? fm.contentsOfDirectory(atPath: path)) ?? []
+        let count = contents.filter { $0 != ".DS_Store" }.count
+
+        Self.trashCacheLock.lock()
+        Self.trashCache = (path, mtime, count)
+        Self.trashCacheLock.unlock()
+        return count
     }
 
     /// Иконки кэшируются: `NSWorkspace.icon(forFile:)` возвращает новый объект
@@ -135,7 +164,11 @@ public final class DockStore {
             save()
             return
         }
-        items = decoded.filter { $0.exists || $0.kind == .trash }
+        // Папки из старых файлов выбрасываются, приложения без файла на диске
+        // не отбрасываем здесь: keepOnlyPinnedApps решит, было ли оно
+        // закреплено руками. Тогда битая иконка остаётся полупрозрачной,
+        // как и обещает README, а не исчезает после перезапуска.
+        items = decoded.filter { $0.kind == .app || $0.kind == .trash }
         keepOnlyPinnedApps()
         ensureTrailingItems()
         if items.isEmpty {
@@ -203,7 +236,11 @@ public final class DockStore {
         var kept: [DockItem] = []
         for item in items where item.kind == .app {
             guard !seen.contains(item.path) else { continue }
-            guard systemPinned.contains(item.path) || manual.contains(item.path) else { continue }
+            if item.exists {
+                guard systemPinned.contains(item.path) || manual.contains(item.path) else { continue }
+            }
+            // Удалённое с диска приложение оставляем полупрозрачной иконкой,
+            // пока пользователь сам не уберёт её из дока — как обещает README.
             seen.insert(item.path)
             kept.append(item)
         }
@@ -244,9 +281,16 @@ public final class DockStore {
 
     public func move(from: Int, to: Int) {
         guard items.indices.contains(from) else { return }
-        let clampedTo = min(max(to, 0), items.count - 1)
-        let item = items.remove(at: from)
-        items.insert(item, at: clampedTo)
+        let item = items[from]
+        // Не даём перетащить корзину/папку в середину приложений: они всегда
+        // остаются в хвосте списка.
+        guard item.kind == .app else { return }
+        var remaining = items
+        remaining.remove(at: from)
+        let lastAppIndex = remaining.lastIndex(where: { $0.kind == .app }).map { $0 + 1 } ?? 0
+        let clampedTo = min(max(to, 0), lastAppIndex)
+        remaining.insert(item, at: clampedTo)
+        items = remaining
         save()
     }
 }

@@ -1,11 +1,22 @@
 import AppKit
 import DocSCore
+import QuartzCore
+
+/// Подложка панели на NSVisualEffectView: клики должны проходить мимо неё
+/// к самой панели, иначе мышь и drag&drop достаются подложке, а не DockBarView.
+private final class BackgroundEffectView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
 
 /// Панель дока на всю ширину экрана.
 ///
 /// Слева — закреплённые приложения, которые сейчас не запущены (Finder всегда
 /// первым). Правее — всё запущенное. У правого края, всегда прижата к нему —
 /// Корзина.
+///
+/// Иконки — отдельные слои Core Animation: при любом изменении раскладки
+/// (запуск, закрытие, закрепление, перестановка) все сдвинувшиеся иконки
+/// одновременно переезжают на новые места (FLIP), а не только одна.
 final class DockBarView: NSView, NSDraggingSource {
 
     static let itemPasteboardType = NSPasteboard.PasteboardType("com.mb.docs.dockitem")
@@ -21,7 +32,157 @@ final class DockBarView: NSView, NSDraggingSource {
         let rect: NSRect
     }
 
+    private enum HighlightStyle {
+        case none
+        case hover
+        case pressed
+        case dropTarget
+    }
+
+    /// Визуал одного элемента панели: контейнер-слой, внутри подсветка,
+    /// иконка, точка запущенного приложения, кольцо запуска и бейдж корзины.
+    private final class ItemVisual {
+        let container = CALayer()
+        let highlight = CALayer()
+        let icon = CALayer()
+        let dot = CALayer()
+        let badge = CALayer()
+
+        var item: DockItem
+        var rect: NSRect
+        var iconKey: String
+        var badgeValue = 0
+        var pendingRemoval = false
+        var cachedExists = true
+        var cachedRunning = false
+
+        var appliedScale: CGFloat = 1
+        var appliedIconOpacity: Float = 1
+        var appliedDotOpacity: Float = 0
+        var appliedHighlightOpacity: Float = 0
+        var appliedHighlightStyle: HighlightStyle = .none
+        var appliedBadgeOpacity: Float = 0
+
+        init(item: DockItem, rect: NSRect) {
+            self.item = item
+            self.rect = rect
+            self.iconKey = ItemVisual.iconKey(for: item)
+
+            container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            container.position = CGPoint(x: rect.midX, y: rect.midY)
+            container.bounds = CGRect(origin: .zero, size: rect.size)
+            container.masksToBounds = false
+
+            highlight.cornerRadius = 7
+            highlight.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            highlight.opacity = 0
+            container.addSublayer(highlight)
+
+            icon.contentsGravity = .resizeAspect
+            icon.minificationFilter = .trilinear
+            icon.magnificationFilter = .linear
+            container.addSublayer(icon)
+
+            dot.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+            dot.cornerRadius = 1.25
+            dot.opacity = 0
+            container.addSublayer(dot)
+
+            badge.backgroundColor = NSColor.clear.cgColor
+            badge.contentsGravity = .resizeAspect
+            badge.opacity = 0
+            badge.zPosition = 10
+            container.addSublayer(badge)
+        }
+
+        static func iconKey(for item: DockItem) -> String {
+            if item.kind == .trash {
+                return "trash:\(item.trashCount > 0 ? "full" : "empty")"
+            }
+            return item.path
+        }
+
+        /// Геометрия подложек внутри контейнера. Модельные значения меняются
+        /// без неявных анимаций — анимации запускает сам DockBarView.
+        func applyGeometry(iconSize: CGFloat, scale: CGFloat, badgeCount: Int) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let size = iconSize
+            container.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            icon.frame = container.bounds
+            icon.contentsScale = scale
+            highlight.frame = CGRect(x: -4, y: -4, width: size + 8, height: size + 8)
+            let d: CGFloat = 2.5
+            dot.bounds = CGRect(x: 0, y: 0, width: d, height: d)
+            // Точка под иконкой, как и раньше: на 2,75 pt ниже её нижнего края.
+            dot.position = CGPoint(x: size / 2, y: -2.75)
+            updateBadge(count: badgeCount, iconSize: size, scale: scale)
+            CATransaction.commit()
+        }
+
+        private func updateBadge(count: Int, iconSize: CGFloat, scale: CGFloat) {
+            guard count > 0 else {
+                badgeValue = 0
+                badge.contents = nil
+                return
+            }
+            if badgeValue == count, badge.contents != nil {
+                positionBadge(iconSize: iconSize)
+                return
+            }
+            badgeValue = count
+            let image = ItemVisual.badgeImage(count: count)
+            badge.contents = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            badge.contentsScale = scale
+            badge.bounds = CGRect(origin: .zero, size: image.size)
+            positionBadge(iconSize: iconSize)
+        }
+
+        private func positionBadge(iconSize: CGFloat) {
+            guard badge.bounds.width > 0 else { return }
+            badge.position = CGPoint(x: iconSize - 3, y: iconSize - 3)
+        }
+
+        private static var badgeImages: [Int: NSImage] = [:]
+
+        private static func badgeImage(count: Int) -> NSImage {
+            if let cached = badgeImages[count] { return cached }
+            let text = "\(count)"
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+            let textWidth = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+            let height: CGFloat = 15
+            let width = max(height, textWidth + 8)
+            let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+                NSColor.systemRed.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: NSColor.white,
+                ]
+                let size = (text as NSString).size(withAttributes: attributes)
+                (text as NSString).draw(
+                    at: NSPoint(x: (rect.width - size.width) / 2,
+                                y: (rect.height - size.height) / 2),
+                    withAttributes: attributes
+                )
+                return true
+            }
+            badgeImages[count] = image
+            return image
+        }
+    }
+
     private let store: DockStore
+
+    // Визуальные слои и подложка.
+    private let backgroundView = BackgroundEffectView()
+    private let topGlow = CAGradientLayer()
+    private let hairline = CALayer()
+    private let dropLine = CALayer()
+    private var itemLayers: [String: ItemVisual] = [:]
+    private var reconcileScheduled = false
+    private var lastLayoutWidth: CGFloat = 0
+
     private var hoverIndex: Int?
     private var dropIndex: Int?
     private var dropTargetIndex: Int?
@@ -29,33 +190,20 @@ final class DockBarView: NSView, NSDraggingSource {
     private var mouseDownPoint: NSPoint?
     private var dragStarted = false
 
-    /// Прямоугольники элементов на момент последней отрисовки — откуда лететь анимации.
-    private var lastRects: [String: NSRect] = [:]
-    /// Элементы, которые сейчас летят: их не рисуем, пока летит снимок.
-    private var flyingPaths: Set<String> = []
-
-    /// Подсказка с названием появляется через полсекунды после наведения.
+    /// Подсказка с названием появляется через 0,4 с после наведения.
     private var tooltipTimer: Timer?
     private var tooltipWindow: DockTooltipWindow?
 
     // MARK: - Индикатор запуска
 
     /// Приложения, которые сейчас запускаются: id → элемент и момент клика.
-    /// Клик по иконке не всегда даёт видимый результат сразу: Chrome, PhpStorm,
-    /// тяжёлые Electron-приложения грузятся секундами, и до появления окна
-    /// непонятно, сработал клик или нет. Пока идёт запуск, вокруг иконки
-    /// бежит кольцо, а сама иконка притушена.
     private var launching: [String: (item: DockItem, since: Date)] = [:]
     /// Кольца — слои Core Animation. Крутит их видеокарта своим ходом,
     /// с частотой экрана (60/120 Гц), и главный поток в этом не участвует.
-    /// Перерисовывать панель покадрово не нужно вообще.
     private var launchRings: [String: CALayer] = [:]
     /// Таймер только для сверки с системой: запустилось ли уже приложение.
     private var launchTimer: Timer?
-    /// Сколько держим индикатор без подтверждения, прежде чем погасить.
-    /// Это страховка от вечного кольца, а не оценка скорости запуска:
-    /// тяжёлое приложение, которое грузится дольше, всё равно появится
-    /// в правой части панели само.
+    /// Страховка от вечного кольца, а не оценка скорости запуска.
     private let launchTimeout: TimeInterval = 30
     /// Как часто сверяться с системой, запустилось ли приложение.
     private let launchStateInterval: TimeInterval = 0.2
@@ -74,17 +222,16 @@ final class DockBarView: NSView, NSDraggingSource {
     // Настройки внешнего вида
     var iconSize: CGFloat = 23 { didSet { invalidateLayout() } }
     var spacing: CGFloat = 5 { didSet { invalidateLayout() } }
-    var showRunningDot = true
-    /// Прозрачность подложки, 0…1. Иконки, подписи и точка под запущенными
-    /// рисуются с полной непрозрачностью при любом значении: гасится только фон.
-    var panelOpacity: CGFloat = 1 { didSet { needsDisplay = true } }
+    var showRunningDot = true { didSet { refreshVisualStates() } }
+    /// Прозрачность подложки, 0…1. Гасится только фон: иконки, точки и
+    /// бейджи остаются полностью видимыми при любом значении.
+    var panelOpacity: CGFloat = 1 { didSet { applyBackgroundAppearance() } }
 
     private let sidePadding: CGFloat = 7
     private let dotArea: CGFloat = 3.5
     /// Задержка перед показом названия при наведении.
-    private let tooltipDelay: TimeInterval = 0.5
+    private let tooltipDelay: TimeInterval = 0.4
     /// Отступ между запущенными приложениями и корзиной у правого края.
-    /// Разделительной полосы нет: корзина просто стоит последней.
     private let trashGap: CGFloat = 9
 
     init(store: DockStore) {
@@ -92,10 +239,77 @@ final class DockBarView: NSView, NSDraggingSource {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+
+        backgroundView.material = .hudWindow
+        backgroundView.blendingMode = .behindWindow
+        backgroundView.state = .active
+        backgroundView.appearance = NSAppearance(named: .darkAqua)
+        backgroundView.wantsLayer = true
+        backgroundView.layer?.masksToBounds = true
+        backgroundView.autoresizingMask = [.width, .height]
+        addSubview(backgroundView, positioned: .below, relativeTo: nil)
+
+        topGlow.colors = [
+            NSColor.white.withAlphaComponent(0.055).cgColor,
+            NSColor.clear.cgColor,
+        ]
+        topGlow.startPoint = CGPoint(x: 0.5, y: 1.0)
+        topGlow.endPoint = CGPoint(x: 0.5, y: 0.0)
+        backgroundView.layer?.addSublayer(topGlow)
+
+        hairline.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        backgroundView.layer?.addSublayer(hairline)
+
+        dropLine.backgroundColor = NSColor.controlAccentColor.cgColor
+        dropLine.cornerRadius = 1
+        dropLine.opacity = 0
+        dropLine.zPosition = 100
+        layer?.addSublayer(dropLine)
+
         registerForDraggedTypes([.fileURL, DockBarView.itemPasteboardType])
+        applyBackgroundAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) не используется") }
+
+    override var isFlipped: Bool { false }
+
+    // MARK: - Подложка
+
+    private func applyBackgroundAppearance() {
+        let alpha = min(max(panelOpacity, 0), 1)
+        backgroundView.alphaValue = alpha
+        backgroundView.isHidden = alpha <= 0.001
+    }
+
+    private func updateBackgroundGeometry() {
+        if backgroundView.frame != bounds {
+            backgroundView.frame = bounds
+        }
+        backgroundView.layer?.zPosition = -10
+        let height = bounds.height
+        let glowHeight = min(12, max(0, height))
+        topGlow.frame = CGRect(x: 0, y: max(0, height - glowHeight),
+                               width: bounds.width, height: glowHeight)
+        hairline.frame = CGRect(x: 0, y: max(0, height - 1),
+                                width: bounds.width, height: 1)
+    }
+
+    override func layout() {
+        super.layout()
+        updateBackgroundGeometry()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateBackgroundGeometry()
+        if abs(lastLayoutWidth - newSize.width) > 0.5 {
+            lastLayoutWidth = newSize.width
+            layoutCache = nil
+            scheduleReconcile()
+        }
+    }
 
     // MARK: - Индикатор запуска
 
@@ -104,7 +318,7 @@ final class DockBarView: NSView, NSDraggingSource {
         guard item.kind == .app, launching[item.id] == nil else { return }
         launching[item.id] = (item, Date())
         installLaunchRing(for: item)
-        needsDisplay = true
+        refreshVisualStates()
         startLaunchTimer()
     }
 
@@ -114,85 +328,92 @@ final class DockBarView: NSView, NSDraggingSource {
         guard launching.removeValue(forKey: id) != nil else { return }
         removeLaunchRing(for: id)
         if launching.isEmpty { stopLaunchTimer() }
-        needsDisplay = true
+        refreshVisualStates()
     }
 
     // MARK: - Кольцо запуска
 
     /// Кольцо — слой Core Animation, а не рисунок в `draw`.
-    ///
-    /// Причина: покадровая перерисовка `NSView` упирается в главный поток
-    /// и на глаз даёт 20–30 кадров. Слой крутит видеокарта, ровно с частотой
-    /// экрана — 60, 120, сколько у монитора. Панель при этом не перерисовывается
-    /// ни разу, пока приложение грузится.
+    /// Вращается вокруг центра иконки, притушенная иконка под ним.
     private func installLaunchRing(for item: DockItem) {
-        guard launchRings[item.id] == nil, let host = layer else { return }
+        guard launchRings[item.id] == nil else { return }
+        if itemLayers[item.id] == nil { syncLayers() }
+        guard let visual = itemLayers[item.id] else { return }
 
-        let container = CALayer()
-        container.masksToBounds = false
+        let ringContainer = CALayer()
+        ringContainer.masksToBounds = false
 
         let track = CAShapeLayer()
         track.fillColor = nil
-        track.strokeColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        track.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
         track.lineWidth = 1.5
-        container.addSublayer(track)
+        ringContainer.addSublayer(track)
 
         let arc = CAShapeLayer()
         arc.fillColor = nil
-        arc.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
-        arc.lineWidth = 2
+        arc.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.95).cgColor
+        arc.lineWidth = 1.75
         arc.lineCap = .round
         // Дуга в четверть оборота: так вращение читается глазом,
         // полное кольцо выглядело бы просто статичным кругом.
         arc.strokeStart = 0
         arc.strokeEnd = 0.28
-        container.addSublayer(arc)
+        ringContainer.addSublayer(arc)
 
-        container.setValue(track, forKey: "track")
-        container.setValue(arc, forKey: "arc")
-        host.addSublayer(container)
-        launchRings[item.id] = container
+        ringContainer.setValue(track, forKey: "track")
+        ringContainer.setValue(arc, forKey: "arc")
+        visual.container.addSublayer(ringContainer)
+        launchRings[item.id] = ringContainer
 
-        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-        spin.fromValue = 0
-        spin.toValue = -2 * Double.pi
-        spin.duration = launchSpinDuration
-        spin.repeatCount = .infinity
-        spin.isRemovedOnCompletion = false
-        container.add(spin, forKey: "spin")
-
-        if let rect = lastRects[item.id] {
-            layoutLaunchRing(for: item, around: rect)
+        if !reduceMotion {
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.fromValue = 0
+            spin.toValue = -2 * Double.pi
+            spin.duration = launchSpinDuration
+            spin.repeatCount = .infinity
+            spin.isRemovedOnCompletion = false
+            ringContainer.add(spin, forKey: "spin")
         }
+
+        layoutLaunchRing(for: item)
     }
 
     private func removeLaunchRing(for id: String) {
         launchRings.removeValue(forKey: id)?.removeFromSuperlayer()
     }
 
-    /// Поставить кольцо вокруг иконки. Геометрию знает только `draw`:
-    /// позиции считаются по фактической ширине панели и числу иконок.
-    private func layoutLaunchRing(for item: DockItem, around base: NSRect) {
+    /// Поставить кольцо вокруг иконки. Слой кольца — потомок контейнера
+    /// иконки, поэтому переезжает вместе с ней без отдельной синхронизации.
+    private func layoutLaunchRing(for item: DockItem) {
         guard let ring = launchRings[item.id],
+              let visual = itemLayers[item.id],
               let track = ring.value(forKey: "track") as? CAShapeLayer,
               let arc = ring.value(forKey: "arc") as? CAShapeLayer
         else { return }
 
-        let ringRect = base.insetBy(dx: -3, dy: -3)
-        guard ringRect.width > 1, ringRect.height > 1 else { return }
+        let base = visual.container.bounds
+        guard base.width > 1, base.height > 1 else { return }
+        let ringSize = CGSize(width: base.width + 6, height: base.height + 6)
 
-        // Слой вращается вокруг своей середины, поэтому его bounds квадратные,
-        // а position — центр иконки.
-        ring.bounds = CGRect(origin: .zero, size: ringRect.size)
-        ring.position = CGPoint(x: ringRect.midX, y: ringRect.midY)
+        ring.bounds = CGRect(origin: .zero, size: ringSize)
+        ring.position = CGPoint(x: base.midX, y: base.midY)
 
         let path = CGPath(
-            ellipseIn: CGRect(x: 1, y: 1, width: ringRect.width - 2, height: ringRect.height - 2),
+            ellipseIn: CGRect(x: 1, y: 1, width: ringSize.width - 2, height: ringSize.height - 2),
             transform: nil
         )
         for shape in [track, arc] {
             shape.frame = ring.bounds
             shape.path = path
+        }
+    }
+
+    /// Переставить все активные кольца (например, после смены размера иконок).
+    private func layoutLaunchRings() {
+        for (id, _) in launchRings {
+            if let entry = launching[id] {
+                layoutLaunchRing(for: entry.item)
+            }
         }
     }
 
@@ -224,11 +445,9 @@ final class DockBarView: NSView, NSDraggingSource {
                 changed = true
             }
         }
-        if changed { needsDisplay = true }
+        if changed { refreshVisualStates() }
         if launching.isEmpty { stopLaunchTimer() }
     }
-
-    override var isFlipped: Bool { false }
 
     // MARK: - Данные
 
@@ -259,8 +478,7 @@ final class DockBarView: NSView, NSDraggingSource {
     }
 
     /// Готовая раскладка: считается один раз и живёт до изменения списка,
-    /// настроек, ширины панели или состояния приложений. `placements()` и
-    /// `index(at:)` зовутся на каждом движении мыши — пересчитывать их нельзя.
+    /// настроек, ширины панели или состояния приложений.
     private struct Layout {
         let width: CGFloat
         let placements: [Placed]
@@ -273,7 +491,19 @@ final class DockBarView: NSView, NSDraggingSource {
     /// Сбросить кэш раскладки: список, настройки или запущенные изменились.
     func invalidateLayout() {
         layoutCache = nil
-        needsDisplay = true
+        scheduleReconcile()
+    }
+
+    /// Несколько изменений за один тик runloop (например, настройки применяются
+    /// по одному полю) схлопываются в один пересчёт слоёв и одну анимацию.
+    private func scheduleReconcile() {
+        guard !reconcileScheduled else { return }
+        reconcileScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reconcileScheduled = false
+            self.syncLayers()
+        }
     }
 
     /// Закреплённые приложения, которые сейчас не запущены — левая часть.
@@ -300,7 +530,10 @@ final class DockBarView: NSView, NSDraggingSource {
     }
 
     /// Всё запущенное — правая часть, включая закреплённое.
-    /// Закреплённое приложение при запуске уходит из левой части сюда.
+    /// Порядок стабильный: по времени появления приложения (кто раньше
+    /// запустился — тот ближе к правому краю). Новое приложение встаёт в конец
+    /// этого списка и не сдвигает уже стоящие иконки, а не пересортировывает
+    /// всю правую группу по алфавиту.
     private func runningItems(_ snapshot: RunningSnapshot) -> [DockItem] {
         var pinnedByPath: [String: DockItem] = [:]
         var pinnedByID: [String: DockItem] = [:]
@@ -309,7 +542,7 @@ final class DockBarView: NSView, NSDraggingSource {
             if let id = item.bundleIdentifier { pinnedByID[id] = item }
         }
 
-        var result: [DockItem] = []
+        var entries: [(item: DockItem, date: Date, name: String)] = []
         var seen = Set<String>()
 
         for app in snapshot.apps {
@@ -322,18 +555,21 @@ final class DockBarView: NSView, NSDraggingSource {
             guard !seen.contains(key) else { continue }
             seen.insert(key)
 
+            let item: DockItem
             if let pinned = pinnedByPath[path] {
-                result.append(pinned)
+                item = pinned
             } else if let id = app.bundleIdentifier, let pinned = pinnedByID[id] {
-                result.append(pinned)
+                item = pinned
             } else {
-                result.append(DockItem(path: path))
+                item = DockItem(path: path)
             }
+            entries.append((item, app.launchDate ?? .distantPast, item.name))
         }
 
-        return result.sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        return entries.sorted { lhs, rhs in
+            if lhs.date != rhs.date { return lhs.date < rhs.date }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }.map(\.item)
     }
 
     /// Закреплено ли приложение (независимо от того, на какой стороне оно нарисовано).
@@ -450,9 +686,6 @@ final class DockBarView: NSView, NSDraggingSource {
         currentLayout().placements
     }
 
-    /// Разделителя между запущенными и корзиной нет: корзина просто стоит
-    /// у правого края.
-
     private func index(at point: NSPoint) -> Int? {
         for (i, placed) in placements().enumerated()
         where placed.rect.insetBy(dx: -spacing / 2, dy: -spacing / 2).contains(point) {
@@ -471,123 +704,375 @@ final class DockBarView: NSView, NSDraggingSource {
         return pinned.count
     }
 
-    // MARK: - Отрисовка
+    // MARK: - Слои, отрисовка и FLIP-анимации
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Подложка. Прозрачность задаётся настройкой: при нуле подложки нет
-        // совсем, на экране остаются только иконки. Гасится именно фон —
-        // иконки, подписи и точка под запущенными рисуются как обычно.
-        let alpha = min(max(panelOpacity, 0), 1)
-        if alpha > 0.001 {
-            NSColor.black.withAlphaComponent(alpha).setFill()
-            NSBezierPath(rect: bounds).fill()
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 
-            // Тонкая линия сверху — часть подложки, поэтому гаснет вместе с ней.
-            NSColor.white.withAlphaComponent(0.08 * alpha).setFill()
-            NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
-        }
+    private static let stateTiming = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
 
+    /// Полная синхронизация слоёв с текущей раскладкой.
+    ///
+    /// Для каждой иконки сравнивается старый и новый прямоугольник: если
+    /// позиция или размер изменились, слой переезжает анимацией (FLIP).
+    /// Новые элементы плавно появляются, исчезнувшие — гаснут и удаляются.
+    private func syncLayers() {
+        guard bounds.width > 0 else { return }
         let layout = currentLayout()
         let placed = layout.placements
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let reduced = reduceMotion
+        let presentIDs = Set(placed.map { $0.slot.item.id })
 
-        var rects: [String: NSRect] = [:]
+        // Удалённые из раскладки элементы.
+        for (id, visual) in itemLayers where !presentIDs.contains(id) {
+            removeVisual(visual, id: id, animated: !reduced)
+        }
+
         for entry in placed {
-            rects[entry.slot.item.id] = entry.rect
-        }
-        lastRects = rects
+            let item = entry.slot.item
+            let id = item.id
+            let target = entry.rect
 
-        // Подсветка приложения, в которое упадёт перетаскиваемый файл.
-        if let target = dropTargetIndex, target < placed.count {
-            let r = placed[target].rect.insetBy(dx: -4, dy: -4)
-            NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
-            NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
+            let visual: ItemVisual
+            let isNew: Bool
+            if let existing = itemLayers[id] {
+                visual = existing
+                isNew = false
+                if existing.pendingRemoval {
+                    existing.pendingRemoval = false
+                    existing.container.removeAllAnimations()
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    existing.container.opacity = 1
+                    existing.container.transform = CATransform3DIdentity
+                    CATransaction.commit()
+                    existing.appliedScale = 1
+                }
+                existing.item = item
+                existing.rect = target
+
+                let oldPosition = existing.container.presentation()?.position ?? existing.container.position
+                let newPosition = CGPoint(x: target.midX, y: target.midY)
+                let oldSize = (existing.container.presentation()?.bounds.size) ?? existing.container.bounds.size
+                let newSize = target.size
+
+                let badgeCount = item.kind == .trash ? item.trashCount : 0
+                visual.applyGeometry(iconSize: target.width, scale: scale, badgeCount: badgeCount)
+
+                // Переезд — пружинкой; размер (ползунок размера иконок) — мягко.
+                if hypot(oldPosition.x - newPosition.x, oldPosition.y - newPosition.y) > 0.5 {
+                    if reduced {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        visual.container.position = newPosition
+                        CATransaction.commit()
+                    } else {
+                        animateFlip(visual, from: oldPosition, to: newPosition)
+                    }
+                } else {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    visual.container.position = newPosition
+                    CATransaction.commit()
+                }
+
+                if abs(oldSize.width - newSize.width) > 0.5 || abs(oldSize.height - newSize.height) > 0.5,
+                   !reduced {
+                    animateBounds(visual.container,
+                                  from: CGRect(origin: .zero, size: oldSize),
+                                  to: CGRect(origin: .zero, size: newSize))
+                }
+            } else {
+                visual = ItemVisual(item: item, rect: target)
+                itemLayers[id] = visual
+                layer?.addSublayer(visual.container)
+                isNew = true
+                let badgeCount = item.kind == .trash ? item.trashCount : 0
+                visual.applyGeometry(iconSize: target.width, scale: scale, badgeCount: badgeCount)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                visual.container.position = CGPoint(x: target.midX, y: target.midY)
+                visual.container.opacity = 1
+                CATransaction.commit()
+                if !reduced {
+                    animateAppear(visual.container)
+                }
+            }
+
+            let newKey = ItemVisual.iconKey(for: item)
+            if isNew || visual.iconKey != newKey {
+                visual.iconKey = newKey
+                let image = item.icon
+                let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                visual.icon.contents = cgImage
+                CATransaction.commit()
+            }
+            // Файловые проверки — только когда раскладка реально менялась,
+            // а не на каждое движение мыши между иконками.
+            visual.cachedExists = item.exists || item.kind == .trash
+            visual.cachedRunning = item.kind == .app && layout.running.contains(item)
         }
 
-        for entry in placed where !flyingPaths.contains(entry.slot.item.id) {
-            drawItem(entry, running: layout.running)
-        }
+        layoutLaunchRings()
+        applyVisualStates(layout: layout, reducedMotion: reduced)
+        updateDropIndicator(animated: !reduced)
+    }
 
-        if let drop = dropIndex {
-            drawDropIndicator(at: drop)
+    private func removeVisual(_ visual: ItemVisual, id: String, animated: Bool) {
+        visual.pendingRemoval = true
+        removeLaunchRing(for: id)
+        guard animated else {
+            visual.container.removeFromSuperlayer()
+            itemLayers.removeValue(forKey: id)
+            return
+        }
+        let fromOpacity = (visual.container.presentation()?.opacity ?? visual.container.opacity)
+        let fromTransform = (visual.container.presentation()?.transform ?? visual.container.transform)
+        let toTransform = CATransform3DMakeScale(0.86, 0.86, 1)
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = fromOpacity
+        fade.toValue = 0
+        fade.duration = 0.18
+        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        visual.container.add(fade, forKey: "remove.fade")
+
+        let shrink = CABasicAnimation(keyPath: "transform")
+        shrink.fromValue = NSValue(caTransform3D: fromTransform)
+        shrink.toValue = NSValue(caTransform3D: toTransform)
+        shrink.duration = 0.18
+        shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        visual.container.add(shrink, forKey: "remove.scale")
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        visual.container.opacity = 0
+        visual.container.transform = toTransform
+        CATransaction.commit()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak visual] in
+            guard let self, let visual, visual.pendingRemoval,
+                  self.itemLayers[id] === visual else { return }
+            visual.container.removeFromSuperlayer()
+            self.itemLayers.removeValue(forKey: id)
         }
     }
 
-    private func drawItem(_ entry: Placed, running: RunningSnapshot) {
-        let base = entry.rect
-        let item = entry.slot.item
-        let image = item.icon
-        let isLaunching = launching[item.id] != nil
-        if item.exists || item.kind == .trash {
-            image.draw(in: base, from: .zero, operation: .sourceOver,
-                       fraction: isLaunching ? 0.5 : 1.0)
-        } else {
-            NSGraphicsContext.saveGraphicsState()
-            image.draw(in: base, from: .zero, operation: .sourceOver, fraction: 0.35)
-            NSGraphicsContext.restoreGraphicsState()
-        }
+    private func animateFlip(_ visual: ItemVisual, from: CGPoint, to: CGPoint) {
+        let spring = CASpringAnimation(keyPath: "position")
+        spring.mass = 1
+        spring.stiffness = 260
+        spring.damping = 26
+        spring.initialVelocity = 0
+        spring.fromValue = NSValue(point: from)
+        spring.toValue = NSValue(point: to)
+        spring.duration = min(spring.settlingDuration, 0.5)
+        spring.timingFunction = Self.stateTiming
+        visual.container.add(spring, forKey: "flip")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        visual.container.position = to
+        CATransaction.commit()
+    }
 
-        if isLaunching {
-            // Само кольцо — слой, он крутится сам. Здесь только ставим его
-            // на место: позиции иконок знает лишь этот метод.
-            layoutLaunchRing(for: item, around: base)
-        } else if showRunningDot, item.kind == .app, running.contains(item) {
-            let d: CGFloat = 2.5
-            let dot = NSRect(x: base.midX - d / 2, y: 1, width: d, height: d)
-            NSColor.white.withAlphaComponent(0.85).setFill()
-            NSBezierPath(ovalIn: dot).fill()
+    private func animateBounds(_ layer: CALayer, from: CGRect, to: CGRect) {
+        let anim = CABasicAnimation(keyPath: "bounds")
+        anim.fromValue = NSValue(rect: from)
+        anim.toValue = NSValue(rect: to)
+        anim.duration = 0.2
+        anim.timingFunction = Self.stateTiming
+        layer.add(anim, forKey: "resize")
+    }
+
+    private func animateAppear(_ layer: CALayer) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.2
+        fade.timingFunction = Self.stateTiming
+        layer.add(fade, forKey: "appear.fade")
+
+        let pop = CASpringAnimation(keyPath: "transform")
+        pop.mass = 1
+        pop.stiffness = 300
+        pop.damping = 26
+        pop.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(0.86, 0.86, 1))
+        pop.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        pop.duration = min(pop.settlingDuration, 0.4)
+        layer.add(pop, forKey: "appear.scale")
+    }
+
+    private func animateLayerOpacity(_ layer: CALayer, to value: Float, duration: CFTimeInterval,
+                                     key: String, reduced: Bool) {
+        if reduced {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.opacity = value
+            CATransaction.commit()
+            return
+        }
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = from
+        anim.toValue = value
+        anim.duration = duration
+        anim.timingFunction = Self.stateTiming
+        layer.add(anim, forKey: key)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = value
+        CATransaction.commit()
+    }
+
+    private func animateLayerTransform(_ layer: CALayer, to value: CATransform3D,
+                                       duration: CFTimeInterval, key: String, reduced: Bool) {
+        if reduced {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = value
+            CATransaction.commit()
+            return
+        }
+        let from = layer.presentation()?.transform ?? layer.transform
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: from)
+        anim.toValue = NSValue(caTransform3D: value)
+        anim.duration = duration
+        anim.timingFunction = Self.stateTiming
+        layer.add(anim, forKey: key)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = value
+        CATransaction.commit()
+    }
+
+    /// Применить к слоям состояние каждого элемента: подсветка ховера/нажатия,
+    /// точка запущенного, притухание при запуске/битом пути, бейдж корзины.
+    private func applyVisualStates(layout: Layout, reducedMotion: Bool) {
+        let placed = layout.placements
+        let hoveredID: String? = hoverIndex.flatMap { $0 < placed.count ? placed[$0].slot.item.id : nil }
+        let pressedID: String? = pressedIndex.flatMap { $0 < placed.count ? placed[$0].slot.item.id : nil }
+        let dropID: String? = dropTargetIndex.flatMap { $0 < placed.count ? placed[$0].slot.item.id : nil }
+
+        for (id, visual) in itemLayers where !visual.pendingRemoval {
+            let item = visual.item
+            let isLaunching = launching[id] != nil
+            let isHovered = id == hoveredID
+            let isPressed = id == pressedID
+            let isDropTarget = id == dropID
+
+            let targetScale: CGFloat = isPressed ? 0.94 : (isHovered ? 1.08 : 1.0)
+            if abs(visual.appliedScale - targetScale) > 0.001 {
+                visual.appliedScale = targetScale
+                let transform = CATransform3DMakeScale(targetScale, targetScale, 1)
+                animateLayerTransform(visual.container, to: transform,
+                                      duration: isPressed ? 0.09 : 0.14,
+                                      key: "state.scale", reduced: reducedMotion)
+            }
+
+            let targetIconOpacity: Float = isLaunching ? 0.65
+                : (visual.cachedExists ? 1.0 : 0.35)
+            if abs(visual.appliedIconOpacity - targetIconOpacity) > 0.001 {
+                visual.appliedIconOpacity = targetIconOpacity
+                animateLayerOpacity(visual.icon, to: targetIconOpacity, duration: 0.16,
+                                    key: "state.iconOpacity", reduced: reducedMotion)
+            }
+
+            let showDot = showRunningDot && visual.cachedRunning && !isLaunching
+            let targetDotOpacity: Float = showDot ? 1 : 0
+            if abs(visual.appliedDotOpacity - targetDotOpacity) > 0.001 {
+                visual.appliedDotOpacity = targetDotOpacity
+                animateLayerOpacity(visual.dot, to: targetDotOpacity, duration: 0.14,
+                                    key: "state.dotOpacity", reduced: reducedMotion)
+            }
+
+            let style: HighlightStyle = isDropTarget ? .dropTarget
+                : (isPressed ? .pressed : (isHovered ? .hover : .none))
+            if style != visual.appliedHighlightStyle {
+                visual.appliedHighlightStyle = style
+                let color: NSColor
+                switch style {
+                case .none: color = NSColor.white.withAlphaComponent(0.10)
+                case .hover: color = NSColor.white.withAlphaComponent(0.10)
+                case .pressed: color = NSColor.white.withAlphaComponent(0.18)
+                case .dropTarget: color = NSColor.controlAccentColor.withAlphaComponent(0.30)
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                visual.highlight.backgroundColor = color.cgColor
+                CATransaction.commit()
+            }
+            let targetHighlightOpacity: Float = style == .none ? 0 : 1
+            if abs(visual.appliedHighlightOpacity - targetHighlightOpacity) > 0.001 {
+                visual.appliedHighlightOpacity = targetHighlightOpacity
+                animateLayerOpacity(visual.highlight, to: targetHighlightOpacity, duration: 0.12,
+                                    key: "state.highlight", reduced: reducedMotion)
+            }
+
+            let badgeOpacity: Float = (item.kind == .trash && visual.badgeValue > 0) ? 1 : 0
+            if abs(visual.appliedBadgeOpacity - badgeOpacity) > 0.001 {
+                visual.appliedBadgeOpacity = badgeOpacity
+                animateLayerOpacity(visual.badge, to: badgeOpacity, duration: 0.14,
+                                    key: "state.badge", reduced: reducedMotion)
+            }
+
+            visual.container.zPosition = (isHovered || isPressed || isDropTarget) ? 5 : 0
         }
     }
 
-    private func drawDropIndicator(at index: Int) {
+    private func refreshVisualStates() {
+        guard bounds.width > 0 else { return }
+        let layout = currentLayout()
+        applyVisualStates(layout: layout, reducedMotion: reduceMotion)
+    }
+
+    private func updateDropIndicator(animated: Bool) {
+        let canAnimate = animated && !reduceMotion
+        guard let drop = dropIndex else {
+            if dropLine.opacity != 0 {
+                animateLayerOpacity(dropLine, to: 0, duration: 0.12, key: "drop.fade", reduced: !canAnimate)
+            }
+            return
+        }
         let pinned = placements().filter { $0.slot.pinned && $0.slot.item.kind == .app }
         let x: CGFloat
         let y: CGFloat
         if pinned.isEmpty {
             x = sidePadding
             y = dotArea + 2
-        } else if index >= pinned.count {
+        } else if drop >= pinned.count {
             let last = pinned[pinned.count - 1].rect
             x = last.maxX + spacing / 2
             y = last.minY
         } else {
-            let target = pinned[index].rect
+            let target = pinned[drop].rect
             x = target.minX - spacing / 2
             y = target.minY
         }
-        NSColor.controlAccentColor.setFill()
-        NSRect(x: x - 1, y: y, width: 2, height: iconSize).fill()
-    }
-
-    // MARK: - Анимация переезда
-
-    /// Плавно переносит иконку со старого места на новое: приложение запустили
-    /// или закрыли, и оно меняет сторону. Без этого иконка просто исчезает
-    /// в одном месте и появляется в другом.
-    func animateMove(forAppPath path: String) {
-        let id = DockItem(path: path, kind: .app).id
-        guard let from = lastRects[id] else { return }
-        guard let to = placements().first(where: { $0.slot.item.id == id })?.rect else { return }
-        guard abs(from.minX - to.minX) > 1 else { return }
-
-        let image = DockItem(path: path, kind: .app).icon
-        let flying = NSImageView(frame: from)
-        flying.image = image
-        flying.imageScaling = .scaleProportionallyUpOrDown
-        flying.wantsLayer = true
-        addSubview(flying)
-
-        flyingPaths.insert(id)
-        needsDisplay = true
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.32
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            flying.animator().frame = to
-        } completionHandler: { [weak self] in
-            guard let self else { return }
-            flying.removeFromSuperview()
-            self.flyingPaths.remove(id)
-            self.needsDisplay = true
+        let newPosition = CGPoint(x: x, y: y + iconSize / 2)
+        let oldPosition = dropLine.presentation()?.position ?? dropLine.position
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropLine.bounds = CGRect(x: 0, y: 0, width: 2, height: iconSize)
+        CATransaction.commit()
+        if canAnimate && dropLine.opacity > 0 && hypot(oldPosition.x - newPosition.x, oldPosition.y - newPosition.y) > 0.5 {
+            let move = CABasicAnimation(keyPath: "position")
+            move.fromValue = NSValue(point: oldPosition)
+            move.toValue = NSValue(point: newPosition)
+            move.duration = 0.12
+            move.timingFunction = Self.stateTiming
+            dropLine.add(move, forKey: "drop.move")
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dropLine.position = newPosition
+        CATransaction.commit()
+        if dropLine.opacity < 1 {
+            animateLayerOpacity(dropLine, to: 1, duration: 0.12, key: "drop.fade", reduced: !canAnimate)
         }
     }
 
@@ -609,6 +1094,7 @@ final class DockBarView: NSView, NSDraggingSource {
         let newHover = index(at: point)
         guard newHover != hoverIndex else { return }
         hoverIndex = newHover
+        refreshVisualStates()
         hideTooltip()
         scheduleTooltip()
     }
@@ -622,9 +1108,10 @@ final class DockBarView: NSView, NSDraggingSource {
         tooltipTimer?.invalidate()
         tooltipTimer = nil
         hideTooltip()
+        refreshVisualStates()
     }
 
-    /// Название показывается через полсекунды после наведения, а не сразу.
+    /// Название показывается через 0,4 с после наведения, а не сразу.
     private func scheduleTooltip() {
         tooltipTimer?.invalidate()
         guard hoverIndex != nil else { return }
@@ -666,6 +1153,7 @@ final class DockBarView: NSView, NSDraggingSource {
         tooltipTimer?.invalidate()
         tooltipTimer = nil
         hideTooltip()
+        refreshVisualStates()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -684,6 +1172,7 @@ final class DockBarView: NSView, NSDraggingSource {
             pressedIndex = nil
             mouseDownPoint = nil
             dragStarted = false
+            refreshVisualStates()
         }
         guard !dragStarted, let idx = pressedIndex else { return }
         let placed = placements()
@@ -1019,7 +1508,7 @@ final class DockBarView: NSView, NSDraggingSource {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         AppLauncher.emptyTrash(trash)
-        needsDisplay = true
+        syncLayers()
     }
 
     @objc private func menuAdd() {
@@ -1102,27 +1591,39 @@ final class DockBarView: NSView, NSDraggingSource {
             let placed = placements()
             if idx < placed.count, placed[idx].slot.item.kind == .app {
                 if dropTargetIndex != idx || dropIndex != nil {
+                    let oldTarget = dropTargetIndex
                     dropTargetIndex = idx
                     dropIndex = nil
-                    needsDisplay = true
+                    refreshDropVisuals(previousTarget: oldTarget)
                 }
+                updateDropIndicator(animated: true)
                 return
             }
         }
 
+        let oldTarget = dropTargetIndex
         dropTargetIndex = nil
         let newIndex = insertionIndex(for: point)
         if dropIndex != newIndex {
             dropIndex = newIndex
-            needsDisplay = true
         }
+        if oldTarget != nil {
+            refreshDropVisuals(previousTarget: oldTarget)
+        }
+        updateDropIndicator(animated: true)
+    }
+
+    private func refreshDropVisuals(previousTarget: Int?) {
+        // Индексы могли сдвинуться, поэтому обновляем состояния всех иконок.
+        refreshVisualStates()
     }
 
     private func clearDropState() {
         guard dropIndex != nil || dropTargetIndex != nil else { return }
         dropIndex = nil
         dropTargetIndex = nil
-        needsDisplay = true
+        refreshVisualStates()
+        updateDropIndicator(animated: true)
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -1132,9 +1633,30 @@ final class DockBarView: NSView, NSDraggingSource {
         // Перетаскивание внутри дока.
         if let raw = sender.draggingPasteboard.string(forType: DockBarView.itemPasteboardType) {
             guard let from = store.items.firstIndex(where: { $0.id == raw }) else { return false }
-            let target = insertionIndex(for: point)
-            let to = min(target, store.items.count - 1)
-            store.move(from: from, to: to)
+
+            // Позиция считается по видимым закреплённым иконкам, а перенос
+            // делается по настоящему массиву store.items: там между ними могут
+            // стоять запущенные закреплённые приложения и корзина.
+            let others = placements().filter {
+                $0.slot.pinned && $0.slot.item.kind == .app && $0.slot.item.id != raw
+            }
+            var anchor: (id: String, after: Bool)?
+            if let firstAfter = others.first(where: { point.x < $0.rect.midX }) {
+                anchor = (firstAfter.slot.item.id, false)
+            } else if let last = others.last {
+                anchor = (last.slot.item.id, true)
+            }
+
+            let remaining = store.items.filter { $0.id != raw }
+            var dest = 0
+            if let anchor, let idx = remaining.firstIndex(where: { $0.id == anchor.id }) {
+                dest = anchor.after ? idx + 1 : idx
+            }
+            // Корзина и папки всегда остаются в конце списка.
+            if let firstNonApp = remaining.firstIndex(where: { $0.kind != .app }) {
+                dest = min(dest, firstNonApp)
+            }
+            store.move(from: from, to: dest)
             invalidateLayout()
             onMetricsChanged?()
             return true
@@ -1178,6 +1700,27 @@ final class DockBarView: NSView, NSDraggingSource {
         NSWorkspace.shared.open(urls, withApplicationAt: app.url, configuration: config) { _, error in
             guard let error else { return }
             NSLog("Doc-S: не удалось открыть в \(app.name): \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Доступность (VoiceOver)
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+
+    override func accessibilityChildren() -> [Any]? {
+        placements().map { entry in
+            let item = entry.slot.item
+            let element = NSAccessibilityElement()
+            element.setAccessibilityParent(self)
+            element.setAccessibilityRole(.button)
+            element.setAccessibilityLabel(item.name)
+            let inWindow = convert(entry.rect, to: nil)
+            let screenRect = window?.convertToScreen(inWindow) ?? inWindow
+            element.setAccessibilityFrame(screenRect)
+            element.setAccessibilityIdentifier(item.id)
+            return element
         }
     }
 }

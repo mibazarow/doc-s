@@ -161,5 +161,6 @@ public enum AppLauncher {
         for name in contents where name != ".DS_Store" {
             try? fm.removeItem(at: item.url.appendingPathComponent(name))
         }
+        DockItem.invalidateTrashCache()
     }
 }

@@ -25,10 +25,12 @@ final class Preferences {
 
     var spacing: CGFloat {
         get {
-            let v = defaults.double(forKey: Key.spacing)
-            return v > 0 ? CGFloat(v) : 5
+            // Ноль — допустимое значение (ползунок 0…20), поэтому отличаем
+            // его от «настройка ещё не задана» через object(forKey:).
+            guard defaults.object(forKey: Key.spacing) != nil else { return 5 }
+            return CGFloat(min(max(defaults.double(forKey: Key.spacing), 0), 20))
         }
-        set { defaults.set(Double(newValue), forKey: Key.spacing) }
+        set { defaults.set(Double(min(max(newValue, 0), 20)), forKey: Key.spacing) }
     }
 
     var runningDot: Bool {
