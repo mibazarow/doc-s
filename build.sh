@@ -92,6 +92,23 @@ fi
 
 echo "готово: $APP"
 
+if [[ "$CONFIG" == "release" ]]; then
+    echo "== релизные архивы =="
+    ZIP="Build/Doc-S-$VERSION.zip"
+    DMG="Build/Doc-S-$VERSION.dmg"
+    rm -f "$ZIP" "$DMG"
+    # ZIP — для скриптов и старых инструкций.
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    # DMG — привычный образ: Doc-S.app и ярлык Applications рядом.
+    STAGE="$(mktemp -d)"
+    cp -R "$APP" "$STAGE/Doc-S.app"
+    ln -s /Applications "$STAGE/Applications"
+    hdiutil create -quiet -volname "Doc-S" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+    rm -rf "$STAGE"
+    echo "собрано: $ZIP"
+    echo "собрано: $DMG"
+fi
+
 if [[ "$DO_INSTALL" == "install" ]]; then
     echo "== установка =="
     TARGET="/Applications/Doc-S.app"

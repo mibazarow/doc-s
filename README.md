@@ -300,9 +300,25 @@ Slack, Preview — они так умеют) на обычный `activate` не
 
 ## Установка
 
-Готовый `Doc-S.app` — в [Releases](https://github.com/mibazarow/doc-s/releases).
-Приложение подписано Apple Development, но не нотаризовано, поэтому первый
-запуск: правый клик → «Открыть» (или `xattr -d com.apple.quarantine Doc-S.app`).
+Готовые сборки — в [Releases](https://github.com/mibazarow/doc-s/releases):
+`Doc-S-1.10.1.dmg` (образ: перетащить `Doc-S.app` в `Applications`) и
+`Doc-S-1.10.1.zip` (архив для скриптов). Приложение подписано Apple Development,
+но не нотаризовано, поэтому первый запуск: правый клик → «Открыть» (или
+`xattr -d com.apple.quarantine /Applications/Doc-S.app`).
+
+Через DMG:
+
+```bash
+curl -L -o Doc-S.dmg https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.10.1.dmg
+hdiutil attach Doc-S.dmg
+# перетащить Doc-S из окна образа в Applications или выполнить:
+cp -R /Volumes/Doc-S/Doc-S.app /Applications/
+hdiutil detach /Volumes/Doc-S
+xattr -dr com.apple.quarantine /Applications/Doc-S.app
+open /Applications/Doc-S.app
+```
+
+Через ZIP:
 
 ```bash
 curl -L -o Doc-S.zip https://github.com/mibazarow/doc-s/releases/latest/download/Doc-S-1.10.1.zip
@@ -320,9 +336,9 @@ open /Applications/Doc-S.app
 ## Сборка
 
 ```bash
-./build.sh                  # release в Build/Doc-S.app
+./build.sh                  # release в Build/Doc-S.app + zip и dmg
 ./build.sh debug            # debug
-./build.sh release install  # собрать и поставить в /Applications
+./build.sh release install  # собрать, упаковать и поставить в /Applications
 ```
 
 Подписывается `Apple Development`, если сертификат в связке есть, иначе ad-hoc.
