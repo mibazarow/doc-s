@@ -530,10 +530,8 @@ final class DockBarView: NSView, NSDraggingSource {
     }
 
     /// Всё запущенное — правая часть, включая закреплённое.
-    /// Порядок стабильный: по времени появления приложения (кто раньше
-    /// запустился — тот ближе к правому краю). Новое приложение встаёт в конец
-    /// этого списка и не сдвигает уже стоящие иконки, а не пересортировывает
-    /// всю правую группу по алфавиту.
+    /// Порядок — по алфавиту слева направо: первое по алфавиту приложение
+    /// стоит левее остальных, последнее прижато к правому краю группы.
     private func runningItems(_ snapshot: RunningSnapshot) -> [DockItem] {
         var pinnedByPath: [String: DockItem] = [:]
         var pinnedByID: [String: DockItem] = [:]
@@ -542,7 +540,7 @@ final class DockBarView: NSView, NSDraggingSource {
             if let id = item.bundleIdentifier { pinnedByID[id] = item }
         }
 
-        var entries: [(item: DockItem, date: Date, name: String)] = []
+        var entries: [(item: DockItem, name: String)] = []
         var seen = Set<String>()
 
         for app in snapshot.apps {
@@ -563,12 +561,13 @@ final class DockBarView: NSView, NSDraggingSource {
             } else {
                 item = DockItem(path: path)
             }
-            entries.append((item, app.launchDate ?? .distantPast, item.name))
+            entries.append((item, item.name))
         }
 
         return entries.sorted { lhs, rhs in
-            if lhs.date != rhs.date { return lhs.date < rhs.date }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.item.path.localizedStandardCompare(rhs.item.path) == .orderedAscending
         }.map(\.item)
     }
 
@@ -644,7 +643,10 @@ final class DockBarView: NSView, NSDraggingSource {
             for (i, item) in running.enumerated() {
                 let row = i / per
                 let col = i % per
-                let x = runningRightLimit - iconSize - CGFloat(col) * step
+                // Строка прижата к правому краю, а внутри строки алфавит идёт
+                // слева направо: первый элемент строки — самый левый.
+                let countInRow = min(per, running.count - row * per)
+                let x = runningRightLimit - iconSize - CGFloat(countInRow - 1 - col) * step
                 let y = dotArea + 1.5 + CGFloat(totalRows - 1 - row) * step
                 result.append(Placed(
                     slot: Slot(item: item, pinned: false),

@@ -13,7 +13,7 @@ CONFIG="${1:-release}"
 DO_INSTALL="${2:-}"
 APP="Build/Doc-S.app"
 BIN=".build/$CONFIG/DocS"
-VERSION="1.10.1"
+VERSION="1.10.2"
 
 echo "== сборка ($CONFIG) =="
 swift build -c "$CONFIG"
